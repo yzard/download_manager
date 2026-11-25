@@ -11,7 +11,10 @@ const rows = document.querySelector("#downloads");
 const queueError = document.querySelector("#queue-error");
 const pendingActions = new Set();
 const empty = document.querySelector("#empty");
+const emptyState = document.querySelector("#empty-state");
 const status = document.querySelector("#service-status");
+const nextCheck = document.querySelector("#next-check");
+const monitor = document.querySelector("#monitor-directory");
 const downloadFilter = document.querySelector("#download-filter");
 const loginPanel = document.querySelector("#login-panel");
 const loginForm = document.querySelector("#login-form");
@@ -30,6 +33,47 @@ let sessionGeneration = 0;
 let renewAt = Infinity;
 let renewal;
 
+const themeStorageKey = "download-manager-theme";
+const themeChoices = ["system", "light", "dark"];
+const themeButton = document.querySelector("#theme-toggle");
+
+function readThemeChoice() {
+  try {
+    const saved = localStorage.getItem(themeStorageKey);
+    return themeChoices.includes(saved) ? saved : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function applyTheme(choice) {
+  const root = document.documentElement;
+  root.dataset.themeChoice = choice;
+  if (choice === "system") delete root.dataset.theme;
+  else root.dataset.theme = choice;
+  themeButton.dataset.label = "theme_" + choice;
+  const label = text(themeButton.dataset.label);
+  themeButton.setAttribute("aria-label", label);
+  themeButton.title = label;
+}
+
+themeButton.addEventListener("click", () => {
+  const index = themeChoices.indexOf(document.documentElement.dataset.themeChoice);
+  const next = themeChoices[(index + 1) % themeChoices.length];
+  try {
+    localStorage.setItem(themeStorageKey, next);
+  } catch {
+    // The choice still applies for this page when storage is unavailable.
+  }
+  applyTheme(next);
+});
+
+applyTheme(readThemeChoice());
+
+function filterValue() {
+  return downloadFilter.querySelector("input:checked")?.value ?? "active";
+}
+
 function text(key) {
   return translate(language, key);
 }
@@ -37,6 +81,15 @@ function text(key) {
 function showMessage(element, key) {
   element.dataset.message = key;
   element.textContent = text(key) || "";
+}
+
+function showPhase(key, phase, nextAt) {
+  status.dataset.phase = phase;
+  showMessage(status, key);
+  nextCheck.hidden = !(Number.isFinite(nextAt) && ["idle", "download_failed", "login_failed"].includes(phase));
+  if (!nextCheck.hidden) {
+    nextCheck.textContent = text("nextCheck").replace("{time}", () => formatCheckTime(nextAt));
+  }
 }
 
 function applyLanguage(next) {
@@ -81,11 +134,17 @@ function showSession(next, message) {
     dialog.close();
     current = undefined;
     downloadStatus = undefined;
-    downloadFilter.value = "active";
+    downloadFilter.querySelector('input[value="active"]').checked = true;
     settingsButton.disabled = true;
     setupShown = false;
     rows.replaceChildren();
     queueError.hidden = true;
+    emptyState.hidden = false;
+    showMessage(empty, "connectingDownloads");
+    showPhase("connecting", "connecting");
+    monitor.textContent = "";
+    monitor.title = "";
+    renderSummary([], 0, false);
   }
 }
 
@@ -179,7 +238,7 @@ document.querySelector("#logout").addEventListener("click", async () => {
     await submitJson("/api/v1/auth/logout", {});
     await refreshSession();
   } catch (failure) {
-    showMessage(status, text(failure.message) ? failure.message : "requestFailed");
+    showPhase(text(failure.message) ? failure.message : "requestFailed", "error");
   }
 });
 
@@ -246,6 +305,7 @@ bindForm(form, async (payload) => {
     token.required = false;
   }
   showMessage(settingsDescription, "keepTokens");
+  renderDownloads();
 });
 
 dialog.addEventListener("close", resetSettingsForms);
@@ -258,7 +318,7 @@ document.querySelector("#open-password").addEventListener("click", () => {
 document.querySelector("#close-password").addEventListener("click", () => passwordDialog.close());
 passwordDialog.addEventListener("close", () => passwordForm.reset());
 bindForm(passwordForm, async ({ current_password, new_password, confirm_password }) => {
-  if (new_password !== confirm_password) throw new Error("两次输入的新密码不一致。");
+  if (new_password !== confirm_password) throw new Error("passwordMismatch");
   await submitJson("/api/v1/auth/change-password", { current_password, new_password });
   passwordDialog.close();
   await refreshSession("passwordChanged");
@@ -289,10 +349,18 @@ function labelAction(button, label) {
   button.setAttribute("aria-label", button.title);
 }
 
-function showStatusDetail(cell, message) {
+function showStatusDetail(cell, message, kind) {
   const detail = document.createElement("small");
+  detail.className = kind ? "status-detail " + kind : "status-detail";
   detail.textContent = message;
   cell.append(detail);
+}
+
+function formatCheckTime(seconds) {
+  const deadline = new Date(seconds * 1000);
+  return deadline.toDateString() === new Date().toDateString()
+    ? deadline.toLocaleTimeString(language)
+    : deadline.toLocaleString(language);
 }
 
 function renderRetryDetails(cell, file, queue) {
@@ -300,19 +368,15 @@ function renderRetryDetails(cell, file, queue) {
     if (queue?.phase === "checking") {
       showStatusDetail(cell, text("retryChecking"));
     } else if (Number.isFinite(queue?.next_check_at)) {
-      const deadline = new Date(queue.next_check_at * 1000);
-      const time = deadline.toDateString() === new Date().toDateString()
-        ? deadline.toLocaleTimeString(language)
-        : deadline.toLocaleString(language);
       const label = queue.phase === "downloading" ? "retryAfterRound" : "retryAt";
-      showStatusDetail(cell, text(label).replace("{time}", () => time));
+      showStatusDetail(cell, text(label).replace("{time}", () => formatCheckTime(queue.next_check_at)));
     }
   }
   if (file.last_failure) {
     const failure = file.last_failure;
     const label = text("failure_" + failure.kind) || text("failure_unexpected");
     const reason = label.replace("{code}", () => String(failure.code));
-    showStatusDetail(cell, text("lastFailure").replace("{reason}", () => reason));
+    showStatusDetail(cell, text("lastFailure").replace("{reason}", () => reason), "failure");
   }
 }
 
@@ -325,11 +389,21 @@ function renderFile(file, row = document.createElement("tr")) {
   row.dataset.id = file.id;
   row.dataset.provider = file.provider;
   const [source, name, size, progress, speed, badge, actions] = row.cells;
+  source.className = "source-cell";
   source.textContent = text(file.provider) || file.provider;
   source.title = source.textContent;
-  name.textContent = file.path.split("/").pop() || file.path;
+  const fileName = file.path.split("/").pop() || file.path;
+  const folder = file.path.slice(0, file.path.length - fileName.length).replace(/\/+$/, "") || "/";
+  const nameText = document.createElement("span");
+  nameText.className = "file-name";
+  nameText.textContent = fileName;
+  const folderText = document.createElement("small");
+  folderText.className = "file-path";
+  folderText.textContent = folder;
+  name.replaceChildren(nameText, folderText);
   name.title = file.path;
   name.className = "filename";
+  size.className = "num";
   size.textContent = file.total === null ? "—" : formatBytes(file.total);
   size.title = size.textContent;
 
@@ -338,6 +412,8 @@ function renderFile(file, row = document.createElement("tr")) {
   const archived = Boolean(file.completion);
   const remoteGone = archived && ["remote_deleted", "remote_moved", "remote_replaced"].includes(file.completion.reason);
   const complete = (file.status === "complete" || file.status === "existing") && !remoteGone;
+  row.dataset.state = archived && !remoteGone ? "downloaded" : file.status;
+  row.classList.toggle("archived", archived);
   const local = !active && !complete ? file.local_progress : null;
   const useLocal = local && (local.kind === "checkpoint"
     ? local.bytes >= file.downloaded
@@ -349,18 +425,24 @@ function renderFile(file, row = document.createElement("tr")) {
     const percent = complete ? 100 : total > 0 ? Math.min(100, 100 * downloaded / total) : total === 0 ? 0 : null;
     const bar = document.createElement("progress");
     bar.max = 100;
-    bar.setAttribute("aria-label", text("fileProgress").replace("{file}", () => name.textContent));
+    bar.setAttribute("aria-label", text("fileProgress").replace("{file}", () => fileName));
     if (percent !== null) bar.value = percent;
+    const line = document.createElement("div");
+    line.className = "progress-line";
     const value = document.createElement("span");
+    value.className = "percent";
     value.textContent = percent === null ? text("preparing") : (percent === 0 ? "0" : percent.toFixed(1)) + "%";
-    progress.append(bar, value);
+    line.append(bar, value);
+    progress.append(line);
     if (!complete && Number.isFinite(total)) {
       const bytes = document.createElement("small");
+      bytes.className = "progress-bytes";
       bytes.textContent = formatBytes(downloaded) + " / " + formatBytes(total);
       if (useLocal && local.kind === "local_file") {
         bytes.title = text("unverifiedLocalProgress");
         bytes.setAttribute("aria-label", bytes.textContent + " · " + bytes.title);
         const note = document.createElement("small");
+        note.className = "unverified-note";
         note.textContent = bytes.title;
         progress.append(bytes, note);
       } else {
@@ -372,13 +454,18 @@ function renderFile(file, row = document.createElement("tr")) {
   }
 
   speed.textContent = active ? formatBytes(file.speed) + "/s" : "—";
+  speed.className = active ? "num" : "num num-empty";
   speed.title = speed.textContent;
   badge.className = "download-status";
-  badge.textContent = archived && !remoteGone
+  const pill = document.createElement("span");
+  pill.className = "state-badge";
+  pill.dataset.state = row.dataset.state;
+  pill.textContent = archived && !remoteGone
     ? text("state_downloaded")
     : text("state_" + file.status) || file.status;
+  badge.replaceChildren(pill);
   if (remoteGone) {
-    showStatusDetail(badge, text("completion_" + file.completion.reason));
+    showStatusDetail(badge, text("completion_" + file.completion.reason), "remote");
   }
   const queue = downloadStatus.queues.find((entry) => entry.provider === file.provider);
   renderRetryDetails(badge, file, queue);
@@ -494,17 +581,38 @@ function enableColumnResizing() {
   }
 }
 
+function renderSummary(pending, downloaded, showCompleted) {
+  const counts = {
+    total: pending.length,
+    active: pending.filter((file) => file.status === "active" || file.status === "retrying").length,
+    queued: pending.filter((file) => file.status === "queued").length,
+    paused: pending.filter((file) => file.status === "paused").length,
+    failed: pending.filter((file) => file.status === "failed").length,
+    downloaded,
+  };
+  const number = new Intl.NumberFormat(language);
+  for (const [kind, total] of Object.entries(counts)) {
+    const count = document.querySelector("#summary-" + kind);
+    count.textContent = number.format(total);
+    count.parentElement.classList.toggle("is-zero", total === 0);
+  }
+  document.querySelector("#summary-downloaded").parentElement.hidden = !showCompleted;
+}
+
 function renderDownloads() {
   if (!current || !downloadStatus) return;
   const queue = downloadStatus.queues.find((entry) => entry.phase === "downloading") ?? downloadStatus.queues[0];
   const phase = "phase_" + queue?.phase;
-  showMessage(status, text(phase) ? phase : "starting");
-  document.querySelector("#monitor-directory").textContent = current.monitor_directory || text("noMonitorDirectory");
+  if (text(phase)) showPhase(phase, queue.phase, queue.next_check_at);
+  else showPhase("starting", "connecting");
+  monitor.textContent = current.monitor_directory || text("noMonitorDirectory");
+  monitor.title = monitor.textContent;
+  const pending = downloadStatus.files.filter((file) => !file.completion);
+  const showCompleted = filterValue() === "all";
+  renderSummary(pending, downloadStatus.files.length - pending.length, showCompleted);
   const previous = new Map(Array.from(rows.rows, (row) => [row.dataset.id, row]));
   let position = rows.firstElementChild;
-  const files = downloadFilter.value === "all"
-    ? downloadStatus.files
-    : downloadStatus.files.filter((file) => !file.completion);
+  const files = showCompleted ? downloadStatus.files : pending;
   for (const file of files) {
     const row = renderFile(file, previous.get(file.id));
     previous.delete(file.id);
@@ -512,7 +620,7 @@ function renderDownloads() {
     position = row.nextElementSibling;
   }
   for (const row of previous.values()) row.remove();
-  empty.hidden = files.length > 0;
+  emptyState.hidden = files.length > 0;
   showMessage(empty, current.setup_required ? "saveToStart" : "noDownloads");
 }
 
@@ -528,7 +636,7 @@ async function refresh() {
     const generation = sessionGeneration;
     const [response, downloadsResponse] = await Promise.all([
       postJson("/api/v1/baidu/settings", {}),
-      postJson("/api/v1/downloads/status", {include_completed: downloadFilter.value === "all"}),
+      postJson("/api/v1/downloads/status", {include_completed: filterValue() === "all"}),
     ]);
     if (generation !== sessionGeneration) return;
     if (response.status === 401 || downloadsResponse.status === 401) {
@@ -547,7 +655,8 @@ async function refresh() {
       openSettings();
     }
   } catch {
-    showMessage(session?.username ? status : loginMessage, "reconnecting");
+    if (session?.username) showPhase("reconnecting", "reconnecting");
+    else showMessage(loginMessage, "reconnecting");
   } finally {
     setTimeout(refresh, 1000);
   }

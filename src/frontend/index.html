@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Download Manager</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" type="module"></script>
@@ -10,59 +11,108 @@
 <body>
   <main>
     <header class="page-header">
-      <div>
+      <div class="brand">
+        <svg class="logo-mark" viewBox="0 0 32 32" width="36" height="36" aria-hidden="true" focusable="false">
+          <rect class="tile" width="32" height="32" rx="9"/>
+          <path class="glyph" d="M11 21.5h-1a4.5 4.5 0 0 1-.4-8.98 6.5 6.5 0 0 1 12.6-1.27A4.75 4.75 0 0 1 22 21.5h-1"/>
+          <path class="glyph" d="M16 14.5v9m-3.25-3.25L16 23.5l3.25-3.25"/>
+        </svg>
         <h1>Download Manager</h1>
       </div>
-      <div id="account-actions" class="account-actions" hidden>
-      <span id="signed-in-user" class="muted"></span>
-      <button id="open-settings" disabled class="icon-button" type="button" aria-label="设置" title="设置" data-label="settings">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
-          <path d="m10 3-.6 2.2-1.6.9-2.2-.6-2 3.5 1.6 1.6v1.8L3.6 14l2 3.5 2.2-.6 1.6.9.6 2.2h4l.6-2.2 1.6-.9 2.2.6 2-3.5-1.6-1.6v-1.8l1.6-1.6-2-3.5-2.2.6-1.6-.9L14 3z"/>
-          <circle cx="12" cy="11.5" r="3"/>
-        </svg>
-      </button>
-      <button id="logout" type="button" data-text="logout">退出</button>
+      <div class="header-tools">
+        <div id="account-actions" class="account-actions" hidden>
+          <span class="user-badge">
+            <span class="user-avatar" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></svg>
+            </span>
+            <span class="visually-hidden" data-text="signedInAs">当前用户</span>
+            <span id="signed-in-user"></span>
+          </span>
+          <button id="open-settings" disabled class="icon-button ghost" type="button" aria-label="设置" title="设置" data-label="settings">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="m10 3-.6 2.2-1.6.9-2.2-.6-2 3.5 1.6 1.6v1.8L3.6 14l2 3.5 2.2-.6 1.6.9.6 2.2h4l.6-2.2 1.6-.9 2.2.6 2-3.5-1.6-1.6v-1.8l1.6-1.6-2-3.5-2.2.6-1.6-.9L14 3z"/>
+              <circle cx="12" cy="11.5" r="3"/>
+            </svg>
+          </button>
+          <button id="logout" class="ghost" type="button">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H4"/></svg>
+            <span data-text="logout">退出</span>
+          </button>
+          <span class="header-divider" aria-hidden="true"></span>
+        </div>
+        <button id="theme-toggle" class="icon-button ghost" type="button" data-label="theme_system" aria-label="主题：跟随系统" title="主题：跟随系统">
+          <svg class="theme-icon theme-icon-system" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+          <svg class="theme-icon theme-icon-light" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          <svg class="theme-icon theme-icon-dark" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"/></svg>
+        </button>
       </div>
     </header>
 
     <section id="login-panel" class="panel login-panel" aria-labelledby="login-title">
-      <h2 id="login-title" data-text="login">登录</h2>
-      <p id="login-message" class="muted" role="status">正在连接</p>
+      <div class="login-head">
+        <span class="login-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+        </span>
+        <h2 id="login-title" data-text="login">登录</h2>
+        <p id="login-message" role="status">正在连接</p>
+      </div>
       <form id="login-form" hidden>
-        <label><span data-text="username">用户名</span> <input name="username" autocomplete="username" maxlength="64" required></label>
-        <label><span data-text="password">密码</span> <input name="password" type="password" autocomplete="current-password" required></label>
-        <p class="error" role="alert"></p>
-        <div class="actions"><button type="submit" class="primary" data-text="login">登录</button></div>
+        <label class="field"><span data-text="username">用户名</span> <input name="username" autocomplete="username" maxlength="64" required></label>
+        <label class="field"><span data-text="password">密码</span> <input name="password" type="password" autocomplete="current-password" required></label>
+        <div class="form-footer">
+          <p class="error" role="alert"></p>
+          <div class="actions"><button type="submit" class="primary" data-text="login">登录</button></div>
+        </div>
       </form>
       <form id="account-setup-form" hidden>
-        <label><span data-text="setupCode">一次性设置码</span> <input name="setup_code" type="password" autocomplete="off" spellcheck="false" maxlength="64" required></label>
-        <p class="muted" data-text="setupCodeHelp">在 NAS 终端运行 setup-code 命令获取设置码。</p>
-        <label><span data-text="username">用户名</span> <input name="username" autocomplete="username" maxlength="64" pattern="[A-Za-z0-9._\-]+" required></label>
-        <label><span data-text="password">密码</span> <input name="password" type="password" autocomplete="new-password" minlength="12" required></label>
-        <label><span data-text="confirmPassword">确认密码</span> <input name="confirm_password" type="password" autocomplete="new-password" required></label>
-        <p class="error" role="alert"></p>
-        <div class="actions"><button type="submit" class="primary" data-text="saveAccount">保存账号</button></div>
+        <label class="field"><span data-text="setupCode">一次性设置码</span> <input class="mono setup-code" name="setup_code" type="password" autocomplete="off" spellcheck="false" maxlength="64" required></label>
+        <p class="help" data-text="setupCodeHelp">在 NAS 终端运行 setup-code 命令获取设置码。</p>
+        <label class="field"><span data-text="username">用户名</span> <input name="username" autocomplete="username" maxlength="64" pattern="[A-Za-z0-9._\-]+" required></label>
+        <div class="field-grid">
+          <label class="field"><span data-text="password">密码</span> <input name="password" type="password" autocomplete="new-password" minlength="12" required></label>
+          <label class="field"><span data-text="confirmPassword">确认密码</span> <input name="confirm_password" type="password" autocomplete="new-password" required></label>
+        </div>
+        <div class="form-footer">
+          <p class="error" role="alert"></p>
+          <div class="actions"><button type="submit" class="primary" data-text="saveAccount">保存账号</button></div>
+        </div>
       </form>
     </section>
 
     <section id="downloads-panel" aria-labelledby="downloads-title" class="panel" hidden>
       <div class="panel-header">
-        <div>
+        <div class="panel-title">
           <h2 id="downloads-title" data-text="downloads">百度网盘下载</h2>
-          <p id="monitor-directory" class="muted"></p>
+          <p class="monitor-path">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="monitor-label" data-text="monitorDirectory">网盘监控目录</span>
+            <span id="monitor-directory"></span>
+          </p>
         </div>
-        <div class="download-view">
-          <p id="service-status" class="status" role="status" data-text="connecting">正在连接</p>
-          <label for="download-filter" class="download-filter">
-            <span data-text="downloadFilter">显示</span>
-            <select id="download-filter">
-              <option value="active" selected data-text="activeDownloads">进行中</option>
-              <option value="all" data-text="allDownloads">全部</option>
-            </select>
-          </label>
+        <div class="panel-status">
+          <p id="service-status" class="status-pill" role="status" data-phase="connecting" data-text="connecting">正在连接</p>
+          <p id="next-check" class="next-check" hidden></p>
         </div>
       </div>
-      <p id="queue-error" class="error queue-error" role="alert" hidden></p>
+
+      <div class="panel-toolbar">
+        <ul id="queue-summary" class="queue-summary" data-label="queueSummary" aria-label="队列概览" title="队列概览">
+          <li class="summary-pill is-zero" data-kind="total"><span class="count" id="summary-total">0</span><span data-text="summary_total">任务</span></li>
+          <li class="summary-pill is-zero" data-kind="active"><span class="count" id="summary-active">0</span><span data-text="state_active">下载中</span></li>
+          <li class="summary-pill is-zero" data-kind="queued"><span class="count" id="summary-queued">0</span><span data-text="state_queued">排队中</span></li>
+          <li class="summary-pill is-zero" data-kind="paused"><span class="count" id="summary-paused">0</span><span data-text="state_paused">已暂停</span></li>
+          <li class="summary-pill is-zero" data-kind="failed"><span class="count" id="summary-failed">0</span><span data-text="state_failed">等待重试</span></li>
+          <li class="summary-pill is-zero" data-kind="downloaded" hidden><span class="count" id="summary-downloaded">0</span><span data-text="state_downloaded">已下载</span></li>
+        </ul>
+        <div id="download-filter" class="segmented" role="radiogroup" aria-labelledby="download-filter-label">
+          <span id="download-filter-label" class="visually-hidden" data-text="downloadFilter">显示</span>
+          <label class="segment"><input type="radio" name="download-filter" value="active" checked><span data-text="activeDownloads">进行中</span></label>
+          <label class="segment"><input type="radio" name="download-filter" value="all"><span data-text="allDownloads">全部</span></label>
+        </div>
+      </div>
+
+      <p id="queue-error" class="banner banner-danger" role="alert" hidden></p>
+
       <div class="table-scroll">
         <table>
           <colgroup>
@@ -88,65 +138,114 @@
           <tbody id="downloads"></tbody>
         </table>
       </div>
-      <p id="empty" class="empty" data-text="connectingDownloads">正在连接下载服务</p>
+      <div id="empty-state" class="empty-state">
+        <svg class="empty-illustration" viewBox="0 0 120 88" width="120" height="88" aria-hidden="true" focusable="false">
+          <rect class="fill" x="16" y="52" width="88" height="28" rx="8"/>
+          <path class="line" d="M16 60h24l5 8h30l5-8h24"/>
+          <path class="line" d="M43 38h-3a10 10 0 0 1-1.2-19.93A14 14 0 0 1 66 14.5 11 11 0 0 1 79 38h-2"/>
+          <path class="accent" d="M60 26v24m-7-7 7 7 7-7"/>
+        </svg>
+        <p id="empty" data-text="connectingDownloads">正在连接下载服务</p>
+      </div>
     </section>
   </main>
 
   <dialog id="settings" aria-labelledby="settings-title">
-    <h2 id="settings-title" data-text="settings">设置</h2>
-    <form id="general-settings-form">
-      <fieldset class="settings-section">
-        <legend data-text="general">常规</legend>
-        <label><span data-text="downloadDirectory">下载保存位置</span> <input name="download_directory" required spellcheck="false" placeholder="/downloads" maxlength="4096"></label>
-        <label><span data-text="language">界面语言</span>
-          <select name="language">
-            <option value="zh-CN" lang="zh-CN">中文</option>
-            <option value="en" lang="en">English</option>
-          </select>
-        </label>
-        <label><span data-text="baseUrl">访问路径（Base URL）</span> <input name="base_url" placeholder="/download-manager" maxlength="257" required spellcheck="false" aria-describedby="base-url-help"></label>
-        <p id="base-url-help" class="muted"></p>
-        <p class="error" role="alert"></p>
-        <p class="muted" role="status" hidden data-text="settingsSaved">设置已保存。</p>
-        <div class="actions"><button class="primary" type="submit" data-text="saveGeneral">保存常规设置</button></div>
-      </fieldset>
-    </form>
-    <form id="settings-form" autocomplete="off">
-      <fieldset class="settings-section">
-        <legend data-text="baidu">百度网盘</legend>
-        <p class="muted" id="settings-description"></p>
-        <label>BDUSS <input name="bduss" type="password" spellcheck="false" maxlength="4096"></label>
-        <label>STOKEN <input name="stoken" type="password" spellcheck="false" maxlength="4096"></label>
-        <label><span data-text="monitorDirectory">网盘监控目录</span> <input name="monitor_directory" required spellcheck="false" placeholder="/NAS下载" maxlength="4096"></label>
-        <label><span data-text="checkInterval">检查间隔（秒）</span> <input name="check_interval_seconds" type="number" min="1" max="4294967295" step="1" required></label>
-        <label class="checkbox-option"><input name="delete_after_download" type="checkbox" aria-describedby="baidu-recycle-help"> <span data-text="deleteAfterDownload">下载完成后删除云端原文件</span></label>
-        <p class="muted checkbox-help" id="baidu-recycle-help" data-text="deleteAfterDownloadHelp">本地文件通过完整性校验后，原文件会移到百度网盘回收站。</p>
-        <label class="checkbox-option"><input name="delete_on_remove" type="checkbox" aria-describedby="baidu-remove-help"> <span data-text="deleteOnRemove">移除任务时也删除云端原文件</span></label>
-        <p class="muted checkbox-help" id="baidu-remove-help" data-text="deleteOnRemoveHelp">点击任务旁的叉号时，原文件会移到百度网盘回收站，即使下载尚未完成。</p>
-        <p class="error" role="alert"></p>
-        <p class="muted" role="status" hidden data-text="settingsSaved">设置已保存。</p>
-        <div class="actions"><button class="primary" type="submit" data-text="saveBaidu">保存百度设置</button></div>
-      </fieldset>
-    </form>
-    <section class="account-settings" aria-labelledby="account-settings-title">
-      <h3 id="account-settings-title" data-text="account">账号</h3>
-      <button id="open-password" type="button" data-text="changePassword">修改登录密码</button>
-    </section>
-    <p class="provider-note muted" data-text="xunlei">迅雷 · 待接入</p>
-    <div class="actions"><button id="close-settings" type="button" data-text="close">关闭</button></div>
+    <header class="dialog-header">
+      <h2 id="settings-title" data-text="settings">设置</h2>
+      <button id="close-settings" class="icon-button ghost" type="button" data-label="close" aria-label="关闭" title="关闭">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="dialog-body">
+      <form id="general-settings-form">
+        <fieldset class="settings-section">
+          <legend>
+            <span class="section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" focusable="false"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></span>
+            <span data-text="general">常规</span>
+          </legend>
+          <label class="field"><span data-text="downloadDirectory">下载保存位置</span> <input class="mono" name="download_directory" required spellcheck="false" placeholder="/downloads" maxlength="4096"></label>
+          <div class="field-grid">
+            <label class="field"><span data-text="language">界面语言</span>
+              <select name="language">
+                <option value="zh-CN" lang="zh-CN">中文</option>
+                <option value="en" lang="en">English</option>
+              </select>
+            </label>
+            <label class="field"><span data-text="baseUrl">访问路径（Base URL）</span> <input class="mono" name="base_url" placeholder="/download-manager" maxlength="257" required spellcheck="false" aria-describedby="base-url-help"></label>
+          </div>
+          <p id="base-url-help" class="help"></p>
+          <div class="form-footer">
+            <p class="error" role="alert"></p>
+            <p class="form-status" role="status" hidden data-text="settingsSaved">设置已保存。</p>
+            <div class="actions"><button class="primary" type="submit" data-text="saveGeneral">保存常规设置</button></div>
+          </div>
+        </fieldset>
+      </form>
+
+      <form id="settings-form" autocomplete="off">
+        <fieldset class="settings-section">
+          <legend>
+            <span class="section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M7 18h-.5a4.5 4.5 0 0 1-.4-8.98 6.5 6.5 0 0 1 12.6-1.27A4.75 4.75 0 0 1 18 18H7z"/></svg></span>
+            <span data-text="baidu">百度网盘</span>
+          </legend>
+          <p class="help" id="settings-description"></p>
+          <div class="field-grid">
+            <label class="field">BDUSS <input class="mono" name="bduss" type="password" spellcheck="false" maxlength="4096"></label>
+            <label class="field">STOKEN <input class="mono" name="stoken" type="password" spellcheck="false" maxlength="4096"></label>
+          </div>
+          <div class="field-grid interval">
+            <label class="field"><span data-text="monitorDirectory">网盘监控目录</span> <input class="mono" name="monitor_directory" required spellcheck="false" placeholder="/NAS下载" maxlength="4096"></label>
+            <label class="field"><span data-text="checkInterval">检查间隔（秒）</span> <input name="check_interval_seconds" type="number" min="1" max="4294967295" step="1" required></label>
+          </div>
+          <h3 class="subsection-title" data-text="cloudRecycling">云端回收站</h3>
+          <p class="help" data-text="recycleDefaultsOff">两项默认关闭。原文件会移到百度网盘回收站。</p>
+          <label class="switch-option"><input name="delete_after_download" type="checkbox" role="switch" aria-describedby="baidu-recycle-help"> <span data-text="deleteAfterDownload">下载完成后删除云端原文件</span></label>
+          <p class="switch-help" id="baidu-recycle-help" data-text="deleteAfterDownloadHelp">本地文件通过完整性校验后，原文件会移到百度网盘回收站。</p>
+          <label class="switch-option"><input name="delete_on_remove" type="checkbox" role="switch" aria-describedby="baidu-remove-help"> <span data-text="deleteOnRemove">移除任务时也删除云端原文件</span></label>
+          <p class="switch-help warning" id="baidu-remove-help" data-text="deleteOnRemoveHelp">点击任务旁的叉号时，原文件会移到百度网盘回收站，即使下载尚未完成。</p>
+          <div class="form-footer">
+            <p class="error" role="alert"></p>
+            <p class="form-status" role="status" hidden data-text="settingsSaved">设置已保存。</p>
+            <div class="actions"><button class="primary" type="submit" data-text="saveBaidu">保存百度设置</button></div>
+          </div>
+        </fieldset>
+      </form>
+
+      <section class="account-settings" aria-labelledby="account-settings-title">
+        <div class="section-title">
+          <span class="section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></span>
+          <h3 id="account-settings-title" data-text="account">账号</h3>
+        </div>
+        <button id="open-password" type="button" data-text="changePassword">修改登录密码</button>
+      </section>
+
+      <div class="provider-note">
+        <span class="section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M12 4v10m-4-4 4 4 4-4M5 19h14"/></svg></span>
+        <span class="provider-name" data-text="xunleiName">迅雷</span>
+        <span class="soon-badge" data-text="comingLater">待接入</span>
+      </div>
+    </div>
   </dialog>
+
   <dialog id="password-dialog" aria-labelledby="password-title">
     <form id="password-form">
-      <h2 id="password-title" data-text="changePassword">修改登录密码</h2>
-      <p class="muted" data-text="changePasswordHint">新密码至少 12 个字符。保存后请重新登录。</p>
-      <label><span data-text="currentPassword">当前密码</span> <input name="current_password" type="password" autocomplete="current-password" required></label>
-      <label><span data-text="newPassword">新密码</span> <input name="new_password" type="password" autocomplete="new-password" required minlength="12"></label>
-      <label><span data-text="confirmNewPassword">确认新密码</span> <input name="confirm_password" type="password" autocomplete="new-password" required></label>
-      <p class="error" role="alert"></p>
-      <div class="actions">
+      <header class="dialog-header">
+        <h2 id="password-title" data-text="changePassword">修改登录密码</h2>
+      </header>
+      <div class="dialog-body">
+        <div>
+          <p class="help" data-text="changePasswordHint">新密码至少 12 个字符。保存后请重新登录。</p>
+          <label class="field"><span data-text="currentPassword">当前密码</span> <input name="current_password" type="password" autocomplete="current-password" required></label>
+          <label class="field"><span data-text="newPassword">新密码</span> <input name="new_password" type="password" autocomplete="new-password" required minlength="12"></label>
+          <label class="field"><span data-text="confirmNewPassword">确认新密码</span> <input name="confirm_password" type="password" autocomplete="new-password" required></label>
+          <p class="error" role="alert"></p>
+        </div>
+      </div>
+      <footer class="dialog-footer actions">
         <button id="close-password" type="button" data-text="cancel">取消</button>
         <button class="primary" type="submit" data-text="savePassword">保存密码</button>
-      </div>
+      </footer>
     </form>
   </dialog>
 </body>
