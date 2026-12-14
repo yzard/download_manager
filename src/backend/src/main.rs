@@ -662,11 +662,39 @@ fn xunlei_view(config: &XunleiSettings, membership: Membership) -> XunleiView {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct XunleiInput {
     #[serde(default)]
     clear_refresh: bool,
-    #[serde(flatten)]
-    settings: XunleiSettings,
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    device_id: String,
+    client_id: String,
+    workers: Option<u8>,
+    monitor_directory: String,
+    check_interval_seconds: u32,
+    delete_after_download: bool,
+    delete_on_remove: bool,
+}
+
+impl XunleiInput {
+    fn merge(self, old: &XunleiSettings) -> XunleiSettings {
+        let mut settings = XunleiSettings {
+            access_token: self.access_token,
+            refresh_token: self.refresh_token,
+            device_id: self.device_id,
+            client_id: self.client_id,
+            workers: self.workers,
+            monitor_directory: self.monitor_directory,
+            check_interval_seconds: self.check_interval_seconds,
+            delete_after_download: self.delete_after_download,
+            delete_on_remove: self.delete_on_remove,
+            ..Default::default()
+        };
+        settings.merge(old, self.clear_refresh);
+        settings
+    }
 }
 
 async fn save_xunlei_settings(
@@ -676,11 +704,7 @@ async fn save_xunlei_settings(
 ) -> Result<Json<XunleiView>, AppError> {
     let guard = state.save_lock.clone().lock_owned().await;
     session.require_active().await?;
-    let XunleiInput {
-        mut settings,
-        clear_refresh,
-    } = input;
-    settings.merge(&state.settings.borrow().xunlei, clear_refresh);
+    let settings = input.merge(&state.settings.borrow().xunlei);
     settings
         .validate()
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;

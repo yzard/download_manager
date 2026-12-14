@@ -559,10 +559,12 @@ async fn no_refresh_when_disabled_or_revision_is_stale() {
 #[test]
 fn settings_preserve_or_clear_refresh_without_exposing_secrets() {
     let old = credentials();
-    let payload = json!({"access_token":"","captcha_token":"","client_id":"","device_id":"","monitor_directory":"/folder","check_interval_seconds":300,"delete_on_remove":false,"delete_after_download":false,"refresh_token":"","clear_refresh":false});
+    let mut payload = json!({"access_token":"","captcha_token":"ignored","client_id":"","device_id":"","monitor_directory":"/folder","check_interval_seconds":300,"delete_on_remove":false,"delete_after_download":false,"refresh_token":"","clear_refresh":false});
+    assert!(serde_json::from_value::<crate::XunleiInput>(payload.clone()).is_err());
+    payload.as_object_mut().unwrap().remove("captcha_token");
     let input: crate::XunleiInput = serde_json::from_value(payload).unwrap();
-    let mut config = input.settings;
-    config.merge(&old, input.clear_refresh);
+    let config = input.merge(&old);
+    assert_eq!(config.captcha_token, old.captcha_token);
     assert_eq!(config.refresh_token, "refresh");
     assert_eq!(config.auth_version, 0);
     let view = serde_json::to_value(crate::xunlei_view(&config, Membership::default())).unwrap();

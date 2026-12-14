@@ -232,10 +232,11 @@ impl XunleiSettings {
             || self.device_id != old.device_id
             || self.client_id != old.client_id;
         self.workers = self.workers.or(old.workers);
-        self.captcha_token = self.captcha_token.trim().to_owned();
-        if self.captcha_token.is_empty() && !new_identity {
-            self.captcha_token = old.captcha_token.clone();
-        }
+        self.captcha_token = if new_identity {
+            String::new()
+        } else {
+            old.captcha_token.clone()
+        };
         self.refresh_token = self.refresh_token.trim().to_owned();
         if clear_refresh {
             self.refresh_token.clear();
@@ -248,9 +249,7 @@ impl XunleiSettings {
             old.account_id.clone()
         };
         self.expires_at = if new_identity { None } else { old.expires_at };
-        let changed = new_identity
-            || self.refresh_token != old.refresh_token
-            || self.captcha_token != old.captcha_token;
+        let changed = new_identity || self.refresh_token != old.refresh_token;
         self.auth_version = old.auth_version.wrapping_add(u64::from(changed));
     }
 

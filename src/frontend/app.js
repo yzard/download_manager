@@ -303,7 +303,7 @@ function openSettings() {
     form.elements.check_interval_seconds.value = config.check_interval_seconds;
     form.elements.delete_after_download.checked = config.delete_after_download;
     form.elements.delete_on_remove.checked = config.delete_on_remove;
-    for (const field of form.querySelectorAll('input[type="password"]')) field.required = !config.has_tokens && !["refresh_token", "captcha_token"].includes(field.name);
+    for (const field of form.querySelectorAll('input[type="password"]')) field.required = !config.has_tokens && field.name !== "refresh_token";
     showMessage(form.querySelector("#settings-description, #xunlei-description"), config.has_tokens ? "keepTokens" : provider === "baidu" ? "enterTokens" : "");
   }
   renderXunleiLogin();
