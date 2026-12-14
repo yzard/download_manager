@@ -105,6 +105,11 @@ impl DownloadSession for TestProvider {
 }
 
 impl DownloadTransfer for TestTransfer {
+    fn receive_rate(&self) -> Option<ReceiveRate> {
+        let rate = ReceiveRate::default();
+        rate.record(8);
+        Some(rate)
+    }
     async fn next(&mut self) -> io::Result<TransferEvent> {
         std::future::pending().await
     }
@@ -175,6 +180,10 @@ async fn one_shared_queue_pauses_resumes_and_reconciles_external_removals() {
         }
     });
     wait_until(async || cloud.0.lock().unwrap().started == ["/a"]).await;
+    wait_until(async || status.read().await.files()[0].progress.speed == 8).await;
+    let rows = status.read().await.files();
+    assert_eq!(rows[0].progress.downloaded, 0);
+    assert_eq!(rows[1].progress.speed, 0);
     let ids: std::collections::HashMap<_, _> = status
         .read()
         .await

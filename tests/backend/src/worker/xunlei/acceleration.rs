@@ -120,6 +120,7 @@ impl Server {
             offset,
             TOTAL,
             8,
+            ReceiveRate::default(),
         )
         .unwrap()
     }
@@ -192,6 +193,7 @@ async fn expired_membership_uses_only_standard_and_renewal_enables_preferred() {
     let offset = TOTAL - 4;
     let mut src = server.start(&state, offset);
     assert_eq!(src.next(offset, TOTAL).await.unwrap().unwrap().len(), 4);
+    assert_eq!(src.rate.speed(), 4);
     assert_eq!(state.borrow().mode, Some("standard"));
     drop(src);
     state.send_replace(member());
@@ -233,6 +235,7 @@ async fn slow_range_retries_only_the_unreceived_suffix() {
         6,
         6,
         std::time::Duration::from_millis(250),
+        &ReceiveRate::default(),
     )
     .await
     .unwrap();
@@ -248,7 +251,7 @@ async fn configured_limit_bounds_inflight_and_ready_blocks() {
     assert!(Ranges::new(&client, &url, 0, TOTAL, 1).is_none());
     for workers in [2, 4, 8] {
         let mut ranges = Ranges::new(&client, &url, 0, TOTAL, workers).unwrap();
-        ranges.next(0).await.unwrap();
+        ranges.next(0, &ReceiveRate::default()).await.unwrap();
         assert_eq!(ranges.scheduled, TOTAL.min(BLOCK * u64::from(workers)));
         ranges.stop().await;
     }
@@ -285,6 +288,7 @@ async fn gateway_errors_back_off_twice_before_renewal() {
         10,
         TOTAL,
         IDLE,
+        &ReceiveRate::default(),
     )
     .await;
     assert!(renew_link(&result.unwrap_err()));
@@ -307,9 +311,17 @@ async fn small_continuous_chunks_are_not_stalled() {
             conn.write_all(&[*b]).await.unwrap();
         }
     });
-    let (_, data) = read_range(&Client::new(), &url, 0, 6, 6, Duration::from_millis(300))
-        .await
-        .unwrap();
+    let rate = ReceiveRate::default();
+    let client = Client::new();
+    let read = read_range(&client, &url, 0, 6, 6, Duration::from_millis(300), &rate);
+    tokio::pin!(read);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut read)
+            .await
+            .is_err()
+    );
+    assert!((1..6).contains(&rate.speed()));
+    let (_, data) = read.await.unwrap();
     peer.await.unwrap();
     assert_eq!(data, b"abcdef");
 }

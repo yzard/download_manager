@@ -1,5 +1,7 @@
 pub mod baidu;
 mod queue;
+mod speed;
+pub use speed::ReceiveRate;
 pub mod xunlei;
 
 use crate::{
@@ -83,6 +85,7 @@ pub trait DownloadSession: Send + Sync {
 }
 
 pub trait DownloadTransfer: Send + Sync {
+    fn receive_rate(&self) -> Option<ReceiveRate>;
     fn next(&mut self) -> impl Future<Output = io::Result<TransferEvent>> + Send;
     fn stop(&mut self) -> impl Future<Output = io::Result<()>> + Send;
 }
@@ -181,6 +184,7 @@ pub struct Download {
 
 #[derive(Default)]
 pub struct Snapshot {
+    live_rate: Option<(String, ReceiveRate)>,
     pub phase: &'static str,
     account: String,
     files: Vec<Download>,
@@ -202,6 +206,17 @@ impl Snapshot {
 
     pub fn files(&self) -> Vec<Download> {
         let mut files = self.files.clone();
+        if let Some((id, rate)) = &self.live_rate
+            && let Some(file) = files.iter_mut().find(|f| {
+                f.id == *id
+                    && matches!(
+                        f.progress.status,
+                        DownloadState::Active | DownloadState::Retrying
+                    )
+            })
+        {
+            file.progress.speed = rate.speed();
+        }
         files.sort_by_key(|file| match file.progress.status {
             DownloadState::Active | DownloadState::Retrying => 0,
             DownloadState::Queued => 1,
@@ -263,6 +278,8 @@ async fn download<P: DownloadProvider>(
     next_scan: &mut Instant,
 ) -> io::Result<()> {
     let mut transfer = queue.session.start(file).await?;
+    queue.status.write().await.live_rate =
+        transfer.receive_rate().map(|rate| (file.id.clone(), rate));
     let refresh_at = |deadline| async move {
         sleep_until(deadline).await;
         queue.session.list().await
@@ -411,7 +428,9 @@ async fn run<P: DownloadProvider>(
                     break;
                 };
                 status.write().await.phase = "downloading";
-                if let Err(error) = download(&file, queue, &mut requests, &mut next_scan).await {
+                let result = download(&file, queue, &mut requests, &mut next_scan).await;
+                status.write().await.live_rate = None;
+                if let Err(error) = result {
                     eprintln!("{} download failed for {:?}: {error}", P::ID, file.path);
                     if let Some(row) = status.write().await.file_mut(&file.id) {
                         row.progress.status = DownloadState::Failed;

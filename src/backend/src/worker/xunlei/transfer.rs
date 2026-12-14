@@ -7,7 +7,7 @@ use super::{
 };
 use crate::worker::{
     Download, DownloadState, DownloadTransfer, FailureReason, LocalProgress, LocalProgressKind,
-    TransferEvent, TransferProgress,
+    ReceiveRate, TransferEvent, TransferProgress,
 };
 
 use sha1::{Digest, Sha1};
@@ -16,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 fn partial(path: &Path, id: &str) -> PathBuf {
@@ -104,8 +104,7 @@ pub struct Transfer {
     output: Option<File>,
     source: Option<Source>,
     bytes: u64,
-    started: Instant,
-    offset: u64,
+    rate: ReceiveRate,
     existing: bool,
     completed: Option<Stamp>,
     checking: Option<tokio::task::JoinHandle<io::Result<Stamp>>>,
@@ -128,6 +127,7 @@ impl Transfer {
         let mut source = None;
         let total = file.source_size;
         let mut offset = total;
+        let rate = ReceiveRate::default();
         if existing {
             stamp(&path, total)?;
         } else {
@@ -153,6 +153,7 @@ impl Transfer {
                         .provider
                         .latest(session.config.auth_version)?
                         .workers(),
+                    rate.clone(),
                 )?);
             }
             output = Some(handle);
@@ -169,8 +170,7 @@ impl Transfer {
             output,
             source,
             bytes: offset,
-            started: Instant::now(),
-            offset,
+            rate,
             existing,
             completed: None,
             checking: None,
@@ -200,8 +200,7 @@ impl Transfer {
 
     fn progress(&self, status: DownloadState) -> TransferProgress {
         let speed = if status == DownloadState::Active {
-            ((self.bytes - self.offset) as f64 / self.started.elapsed().as_secs_f64().max(0.001))
-                as u64
+            self.rate.speed()
         } else {
             0
         };
@@ -236,6 +235,7 @@ impl Transfer {
             self.bytes,
             self.file.source_size,
             workers,
+            self.rate.clone(),
         )?);
         self.retry_at = None;
         Ok(())
@@ -320,6 +320,9 @@ impl Transfer {
 }
 
 impl DownloadTransfer for Transfer {
+    fn receive_rate(&self) -> Option<ReceiveRate> {
+        Some(self.rate.clone())
+    }
     async fn next(&mut self) -> io::Result<TransferEvent> {
         Ok(match self.advance().await {
             Ok(event) => event,
@@ -343,6 +346,7 @@ impl DownloadTransfer for Transfer {
                 if let Some(mut source) = self.source.take() {
                     source.stop().await;
                 }
+                self.rate.reset();
                 TransferEvent::Progress(self.progress(DownloadState::Retrying))
             }
             Err(error) => TransferEvent::Finished(

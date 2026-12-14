@@ -2,7 +2,10 @@ use super::{
     api::{Metadata, network},
     invalid,
 };
-use crate::{auth, worker::FailureReason};
+use crate::{
+    auth,
+    worker::{FailureReason, ReceiveRate},
+};
 use reqwest::{
     Client, Response, StatusCode,
     header::{CONTENT_RANGE, RANGE},
@@ -146,12 +149,13 @@ pub(super) fn renew_link(error: &io::Error) -> bool {
 async fn fill_range(
     client: &Client,
     url: &str,
-    start: u64,
-    end: u64,
+    range: std::ops::Range<u64>,
     total: u64,
     idle: Duration,
     bytes: &mut Vec<u8>,
+    rate: Option<&ReceiveRate>,
 ) -> io::Result<()> {
+    let (start, end) = (range.start, range.end);
     use tokio::time::{Instant, timeout_at};
     let length = (end - start) as usize;
     let mut response = open(client, url, start + bytes.len() as u64, end, total, true).await?;
@@ -165,6 +169,9 @@ async fn fill_range(
             return Err(invalid());
         }
         if !chunk.is_empty() {
+            if let Some(rate) = rate {
+                rate.record(chunk.len());
+            }
             bytes.extend_from_slice(&chunk);
             deadline = Instant::now() + idle;
         }
@@ -184,7 +191,15 @@ pub(super) async fn sample(
     let mut bytes = Vec::with_capacity(BLOCK as usize);
     tokio::time::timeout(
         Duration::from_secs(20),
-        fill_range(client, url, start, start + BLOCK, total, IDLE, &mut bytes),
+        fill_range(
+            client,
+            url,
+            start..start + BLOCK,
+            total,
+            IDLE,
+            &mut bytes,
+            None,
+        ),
     )
     .await
     .map_err(|_| io::Error::other(FailureReason::Timeout))??;
@@ -200,13 +215,14 @@ async fn read_range(
     end: u64,
     total: u64,
     idle: Duration,
+    rate: &ReceiveRate,
 ) -> io::Result<(u64, Vec<u8>)> {
     use tokio::time::sleep;
     let length = (end - start) as usize;
     let mut bytes = Vec::with_capacity(length);
     let mut delays = RETRY_DELAYS.into_iter();
     loop {
-        let read = fill_range(client, url, start, end, total, idle, &mut bytes).await;
+        let read = fill_range(client, url, start..end, total, idle, &mut bytes, Some(rate)).await;
         let Err(err) = read else {
             return Ok((start, bytes));
         };
@@ -257,7 +273,7 @@ impl Ranges {
         })
     }
 
-    async fn next(&mut self, offset: u64) -> io::Result<Vec<u8>> {
+    async fn next(&mut self, offset: u64, rate: &ReceiveRate) -> io::Result<Vec<u8>> {
         while self.jobs.len() + self.ready.len() < self.lanes && self.scheduled < self.total {
             let start = self.scheduled;
             let total = self.total;
@@ -265,8 +281,10 @@ impl Ranges {
             self.scheduled = end;
             let client = self.client.clone();
             let url = self.url.clone();
-            self.jobs
-                .spawn(async move { read_range(&client, &url, start, end, total, IDLE).await });
+            let rate = rate.clone();
+            self.jobs.spawn(async move {
+                read_range(&client, &url, start, end, total, IDLE, &rate).await
+            });
         }
         loop {
             if let Some(bytes) = self.ready.remove(&offset) {
@@ -289,6 +307,7 @@ impl Ranges {
 }
 
 pub(super) struct Source {
+    rate: ReceiveRate,
     client: Client,
     membership: watch::Sender<Membership>,
     ordinary: Option<String>,
@@ -351,6 +370,7 @@ impl Source {
         offset: u64,
         total: u64,
         workers: u8,
+        rate: ReceiveRate,
     ) -> io::Result<Self> {
         let accelerate =
             membership.borrow().current().active && metadata.hash.as_deref().is_some_and(verified);
@@ -368,6 +388,7 @@ impl Source {
             None
         };
         let source = Self {
+            rate,
             client: client.clone(),
             membership,
             ordinary: metadata.link.clone(),
@@ -414,7 +435,7 @@ impl Source {
             }
             let active = self.membership.borrow().current().active;
             if active {
-                match ranges.next(offset).await {
+                match ranges.next(offset, &self.rate).await {
                     Ok(bytes) => return Ok(Some(bytes)),
                     Err(err) if renew_link(&err) && (!self.restored || self.ordinary.is_none()) => {
                         return Err(err);
@@ -443,7 +464,10 @@ impl Source {
             }
             let result = self.body.as_mut().ok_or_else(invalid)?.chunk().await;
             match result {
-                Ok(Some(bytes)) => return Ok(Some(bytes.to_vec())),
+                Ok(Some(bytes)) => {
+                    self.rate.record(bytes.len());
+                    return Ok(Some(bytes.to_vec()));
+                }
                 Ok(None) if offset == total => return Ok(None),
                 _ if self.using_preferred && self.ordinary.is_some() && offset < total => {
                     self.body = None;

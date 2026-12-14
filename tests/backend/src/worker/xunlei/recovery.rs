@@ -170,6 +170,7 @@ impl Fixture {
             0,
             SIZE,
             1,
+            Default::default(),
         )
         .unwrap();
         Self {

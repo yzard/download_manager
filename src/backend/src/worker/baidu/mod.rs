@@ -471,6 +471,9 @@ pub struct BaiduTransfer {
 }
 
 impl DownloadTransfer for BaiduTransfer {
+    fn receive_rate(&self) -> Option<crate::worker::ReceiveRate> {
+        None
+    }
     async fn next(&mut self) -> io::Result<TransferEvent> {
         let bytes = self.stdout.fill_buf().await?;
         let count = bytes.len();
