@@ -65,7 +65,21 @@ impl Mock {
                 log.lock()
                     .unwrap()
                     .push(format!("{} {}", request.method(), request.uri()));
-                if request.uri().path() == "/auth/token" {
+                if request.uri().path() == "/shield/captcha/init" {
+                    assert_eq!(request.method(),"POST");
+                    assert!(!request.headers().contains_key("authorization"));
+                    let body:Value=serde_json::from_slice(&axum::body::to_bytes(request.into_body(),8192).await.unwrap()).unwrap();
+                    assert_eq!(body["meta"]["user_id"],"account");
+                    assert_eq!(body["captcha_token"],"captcha");
+                    assert_eq!(body["client_id"],"client");
+                    assert_eq!(body["device_id"],"device");
+                    assert!(body["action"].as_str().unwrap().ends_with("/files"));
+                } else if request.uri().query()==Some("space=test") {
+                    let header = request.headers().get("x-captcha-token").unwrap();
+                    if header=="captcha" {return (axum::http::StatusCode::BAD_REQUEST,Json(json!({"error_code":9}))).into_response();}
+                    assert_eq!(header,"rotated-captcha");
+                    return Json(page(vec![])).into_response();
+                } else if request.uri().path() == "/auth/token" {
                     assert_eq!(request.method(), "POST");
                     assert!(!request.headers().contains_key("authorization"));
                     let bytes=axum::body::to_bytes(request.into_body(),8192).await.unwrap();
@@ -476,7 +490,21 @@ async fn concurrent_expiring_reads_share_one_refresh() {
 #[tokio::test]
 async fn refresh_stops_on_challenge_wrong_account_or_second_expiry() {
     for (responses, count) in [
-        (vec![json!({"error_code":9,"error":"captcha_invalid"})], 1),
+        (
+            vec![
+                json!({"error_code":9,"error":"captcha_invalid"}),
+                json!({"url":"https://example.org/verify","captcha_token":"pending"}),
+            ],
+            2,
+        ),
+        (
+            vec![
+                json!({"error_code":9}),
+                json!({"captcha_token":"candidate"}),
+                json!({"error":"captcha_invalid"}),
+            ],
+            3,
+        ),
         (
             vec![
                 json!({"error_code":4121}),
@@ -607,4 +635,51 @@ async fn challenge_after_rotation_keeps_only_the_new_refresh_token() {
     assert_eq!(saved.access_token, "original");
     assert_eq!(saved.refresh_token, "rotated");
     assert_eq!(saved.account_id.as_deref(), Some("account"));
+}
+
+#[tokio::test]
+async fn captcha_rotation_without_refresh_token_is_shared_and_persisted() {
+    let mock = Mock::new(vec![
+        json!({"id":"account"}),
+        json!({"captcha_token":"rotated-captcha"}),
+    ])
+    .await;
+    let mut config = credentials();
+    config.account_id = None;
+    config.refresh_token.clear();
+    let provider = login_provider(&mock, config);
+    let client = &mock.session.api;
+    provider.account(client, 0).await.unwrap();
+    let read = || {
+        provider.get(
+            client,
+            client.get(&mock.session.files).query(&[("space", "test")]),
+            0,
+        )
+    };
+    let (a, b) = tokio::join!(read(), read());
+    assert!(a.is_ok() && b.is_ok());
+    let saved = crate::storage::load_xunlei(&mock._dir.path().join("login.sqlite3")).unwrap();
+    assert_eq!(saved.captcha_token, "rotated-captcha");
+    assert_eq!(saved.access_token, "original");
+    assert_eq!(saved.auth_version, 0);
+    assert!(saved.refresh_token.is_empty());
+    let restarted = login_provider(&mock, saved);
+    restarted
+        .get(
+            client,
+            client.get(&mock.session.files).query(&[("space", "test")]),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.starts_with("POST"))
+            .count(),
+        1
+    );
 }

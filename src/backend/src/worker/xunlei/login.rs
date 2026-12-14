@@ -75,6 +75,7 @@ impl Xunlei {
         let mut latest = self.latest(config.auth_version)?;
         latest.account_id = config.account_id;
         latest.access_token = config.access_token;
+        latest.captcha_token = config.captcha_token;
         latest.refresh_token = config.refresh_token;
         latest.expires_at = config.expires_at;
         let path = self.database.clone();
@@ -116,16 +117,18 @@ impl Xunlei {
         {
             return Ok(config);
         }
-        let response = client
-            .post(format!("{}/auth/token", self.user_api))
-            .json(&serde_json::json!({
-                "client_id":config.client_id,
-                "grant_type":"refresh_token",
-                "refresh_token":config.refresh_token,
-            }))
-            .send()
-            .await
-            .map_err(api::network)?;
+        let response = api::captcha(
+            client.post(format!("{}/auth/token", self.user_api)),
+            &config,
+        )?
+        .json(&serde_json::json!({
+            "client_id":config.client_id,
+            "grant_type":"refresh_token",
+            "refresh_token":config.refresh_token,
+        }))
+        .send()
+        .await
+        .map_err(api::network)?;
         if !response.status().is_success() {
             return Err(if response.status().is_client_error() {
                 login_required()
@@ -148,8 +151,7 @@ impl Xunlei {
                 .ok_or_else(invalid)?,
         );
         config.validate().map_err(|_| invalid())?;
-        let request = client
-            .get(format!("{}/user/me", self.user_api))
+        let request = api::captcha(client.get(format!("{}/user/me", self.user_api)), &config)?
             .bearer_auth(&config.access_token);
         let me = api::read(request).await.map_err(api::ReadError::into_io);
         let (account, membership) = match me.and_then(|data| {
@@ -196,20 +198,86 @@ impl Xunlei {
         if due {
             config = self.renew(config, client.clone()).await?;
         }
-        let first = request
-            .try_clone()
-            .ok_or_else(invalid)?
-            .bearer_auth(&config.access_token);
-        match api::read(first).await {
-            Ok(data) => Ok(data),
-            Err(api::ReadError::Expired) if !due => {
-                let renewed = self.renew(config, client.clone()).await?;
-                api::read(request.bearer_auth(&renewed.access_token))
-                    .await
-                    .map_err(|e| e.into_io())
+        let mut renewed = due;
+        loop {
+            let first = api::captcha(request.try_clone().ok_or_else(invalid)?, &config)?
+                .bearer_auth(&config.access_token);
+            match api::read(first).await {
+                Ok(data) => return Ok(data),
+                Err(api::ReadError::Expired) if !renewed => {
+                    config = self.renew(config, client.clone()).await?;
+                    renewed = true;
+                }
+                Err(api::ReadError::Captcha) => {
+                    return self.retry_captcha(client, request, config).await;
+                }
+                Err(e) => return Err(e.into_io()),
             }
-            Err(e) => Err(e.into_io()),
         }
+    }
+
+    // A captcha token is tied to an action. Only retry an idempotent read,
+    // and commit the replacement after the original request has succeeded.
+    async fn retry_captcha(
+        &self,
+        client: &Client,
+        request: RequestBuilder,
+        previous: XunleiSettings,
+    ) -> io::Result<Value> {
+        let _guard = self.renewal.lock().await;
+        let mut config = self.latest(previous.auth_version)?;
+        let account = config.account_id.as_deref().ok_or_else(login_required)?;
+        let refresh = config.captcha_token == previous.captcha_token;
+        if refresh {
+            let built = request
+                .try_clone()
+                .ok_or_else(invalid)?
+                .build()
+                .map_err(api::network)?;
+            if built.method() != reqwest::Method::GET {
+                return Err(invalid());
+            }
+            let mut url = built.url().clone();
+            url.set_query(None);
+            url.set_fragment(None);
+            let response = client
+                .post(format!("{}/shield/captcha/init", self.user_api))
+                .json(&serde_json::json!({
+                    "action":format!("GET:{url}"),
+                    "captcha_token":config.captcha_token,
+                    "client_id":config.client_id,
+                    "device_id":config.device_id,
+                    "meta":{"user_id":account}
+                }))
+                .send()
+                .await
+                .map_err(api::network)?;
+            if !response.status().is_success() {
+                return Err(login_required());
+            }
+            let data = api::decode(response).await.map_err(|_| login_required())?;
+            if ["url", "error_url"]
+                .iter()
+                .any(|key| !data[*key].is_null() && data[*key] != "")
+            {
+                return Err(login_required());
+            }
+            config.captcha_token = data["captcha_token"]
+                .as_str()
+                .filter(|token| *token != previous.captcha_token)
+                .ok_or_else(login_required)?
+                .to_owned();
+            config.validate().map_err(|_| login_required())?;
+        }
+        self.latest(config.auth_version)?;
+        let data = api::read(api::captcha(request, &config)?.bearer_auth(&config.access_token))
+            .await
+            .map_err(api::ReadError::into_io)?;
+        if refresh {
+            self.persist(config).await?;
+            eprintln!("xunlei: captcha renewed");
+        }
+        Ok(data)
     }
 
     pub(super) async fn account(&self, client: &Client, revision: u64) -> io::Result<String> {
@@ -225,7 +293,7 @@ impl Xunlei {
         if config.account_id.as_ref().is_some_and(|id| *id != account) {
             return Err(login_required());
         }
-        if config.account_id.is_none() && !config.refresh_token.is_empty() {
+        if config.account_id.is_none() {
             config.account_id = Some(account.clone());
             self.persist(config).await?;
         }

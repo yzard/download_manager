@@ -106,7 +106,8 @@ impl DownloadSession for Session {
         self.config.auth_version == latest.auth_version
             && (self.config.access_token == latest.access_token
                 || latest.account_id.as_deref() == Some(self.account()))
-            && self.config.captcha_token == latest.captcha_token
+            && (self.config.captcha_token == latest.captcha_token
+                || latest.account_id.as_deref() == Some(self.account()))
             && self.config.device_id == latest.device_id
             && self.config.client_id == latest.client_id
             && self.config.monitor_directory == latest.monitor_directory

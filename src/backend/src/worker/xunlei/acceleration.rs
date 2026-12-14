@@ -263,6 +263,7 @@ impl Source {
             source.connect(offset, total).await?;
         } else {
             source.set_mode(Some("parallel"));
+            eprintln!("xunlei: parallel transfer started");
         }
         Ok(source)
     }
@@ -296,8 +297,11 @@ impl Source {
                 return Ok(None);
             }
             let active = self.membership.borrow().current().active;
-            if active && let Ok(bytes) = ranges.next(offset).await {
-                return Ok(Some(bytes));
+            if active {
+                match ranges.next(offset).await {
+                    Ok(bytes) => return Ok(Some(bytes)),
+                    Err(err) => eprintln!("xunlei: range failed: {}", FailureReason::from(&err)),
+                }
             }
             ranges.stop().await;
             self.ranges = None;

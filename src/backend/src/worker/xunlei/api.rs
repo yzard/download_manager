@@ -20,7 +20,6 @@ pub(super) fn network(error: reqwest::Error) -> io::Error {
 pub(super) fn client(config: &XunleiSettings) -> io::Result<Client> {
     let mut headers = HeaderMap::new();
     for (key, value) in [
-        ("x-captcha-token", config.captcha_token.clone()),
         ("x-client-id", config.client_id.clone()),
         ("x-device-id", config.device_id.clone()),
     ] {
@@ -38,6 +37,16 @@ pub(super) fn client(config: &XunleiSettings) -> io::Result<Client> {
         .map_err(network)
 }
 
+pub(super) fn captcha(
+    request: RequestBuilder,
+    config: &XunleiSettings,
+) -> io::Result<RequestBuilder> {
+    let mut value =
+        reqwest::header::HeaderValue::from_str(&config.captcha_token).map_err(|_| invalid())?;
+    value.set_sensitive(true);
+    Ok(request.header("x-captcha-token", value))
+}
+
 async fn send(request: RequestBuilder) -> io::Result<Response> {
     let response = request.send().await.map_err(network)?;
     match response.status().as_u16() {
@@ -49,13 +58,14 @@ async fn send(request: RequestBuilder) -> io::Result<Response> {
 
 pub(super) enum ReadError {
     Expired,
+    Captcha,
     Other(io::Error),
 }
 
 impl ReadError {
     pub(super) fn into_io(self) -> io::Error {
         match self {
-            Self::Expired => super::login::login_required(),
+            Self::Expired | Self::Captcha => super::login::login_required(),
             Self::Other(e) => e,
         }
     }
@@ -80,8 +90,8 @@ pub(super) async fn read(request: RequestBuilder) -> Result<Value, ReadError> {
     let status = response.status();
     let data = response.json::<Value>().await.unwrap_or(Value::Null);
     let code = data["error_code"].as_i64();
-    if code == Some(9) || data["error"] == "captcha_invalid" {
-        return Err(ReadError::Other(super::login::login_required()));
+    if code == Some(9) || data["error_code"] == "9" || data["error"] == "captcha_invalid" {
+        return Err(ReadError::Captcha);
     }
     if status == 401 || matches!(code, Some(4122 | 4121 | 10 | 16)) {
         return Err(ReadError::Expired);
@@ -301,10 +311,10 @@ impl Session {
 
     pub(super) async fn trash(&self, file: &Download) -> io::Result<()> {
         let url = format!("{}/{}/trash", self.files, file.remote_id);
+        let config = self.provider.latest(self.config.auth_version)?;
         let response = send(
-            self.api
-                .patch(url)
-                .bearer_auth(self.provider.latest(self.config.auth_version)?.access_token)
+            captcha(self.api.patch(url), &config)?
+                .bearer_auth(config.access_token)
                 .query(&[("space", "")])
                 .json(&serde_json::json!({})),
         )

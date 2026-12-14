@@ -70,7 +70,7 @@ const messages = {
   xunleiMode_original: ["原文件直连", "Original link"],
   xunleiMode_standard: ["普通下载", "Standard"],
   xunleiRenew: ["自动续期（可选）", "Automatic renewal (optional)"],
-  xunleiRenewHelp: ["可填写同一会话的刷新令牌。更换 Authorization、设备或客户端时，请重新填写刷新令牌，否则将关闭续期。需要验证码时请回到迅雷完成验证。", "Use a refresh token from the same session. Changing Authorization, device or client clears the old refresh token. Complete any verification challenge in Xunlei."],
+  xunleiRenewHelp: ["可填写同一会话的刷新令牌。更换 Authorization、设备或客户端时，请重新填写刷新令牌，否则将关闭续期。X-Captcha-Token 失效时会自动尝试刷新。若迅雷要求人工验证，请在网页版完成验证并更新凭据。", "Use a refresh token from the same session. Changing Authorization, device or client clears the old refresh token. The service tries to refresh expired X-Captcha-Tokens automatically. If prompted, complete verification in Xunlei and update your credentials."],
   xunleiClear: ["保存时清除刷新令牌", "Clear refresh token on save"],
   xunleiManual: ["未启用自动续期", "Automatic renewal is off"],
   xunleiAutomatic: ["已配置自动续期", "Automatic renewal configured"],
