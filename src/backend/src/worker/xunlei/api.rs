@@ -154,6 +154,7 @@ impl Entry {
 
 pub(super) struct Metadata {
     pub link: Option<String>,
+    pub preferred: Option<String>,
     pub hash: Option<String>,
 }
 
@@ -275,12 +276,10 @@ impl Session {
         if fresh.id != entry.id || fresh.name != name || fresh.size != entry.size {
             return Err(changed());
         }
-        let link = &data["web_content_link"];
+        let (link, preferred) = super::acceleration::links(&data);
         Ok(Some(Metadata {
-            link: link
-                .as_str()
-                .or_else(|| link["url"].as_str())
-                .map(str::to_owned),
+            link,
+            preferred,
             hash: data["hash"]
                 .as_str()
                 .filter(|s| !s.is_empty())

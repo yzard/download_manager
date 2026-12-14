@@ -1,15 +1,9 @@
-use super::{
-    api::{Metadata, network},
-    changed, invalid,
-};
+use super::{Membership, acceleration::Source, api::Metadata, changed, invalid};
 use crate::worker::{
     Download, DownloadState, DownloadTransfer, FailureReason, LocalProgress, LocalProgressKind,
     TransferEvent, TransferProgress,
 };
-use reqwest::{
-    Client, Response, StatusCode,
-    header::{CONTENT_RANGE, RANGE},
-};
+use reqwest::Client;
 use sha1::{Digest, Sha1};
 use std::{
     fs::{self, File, OpenOptions},
@@ -90,33 +84,13 @@ fn verify(path: &Path, size: u64, expected: &str) -> io::Result<Stamp> {
     Ok(before)
 }
 
-fn validate_range(response: &Response, offset: u64, total: u64) -> io::Result<()> {
-    let expected = format!("bytes {offset}-{}/{total}", total - 1);
-    let valid = match response.status() {
-        StatusCode::OK => offset == 0,
-        StatusCode::PARTIAL_CONTENT => response
-            .headers()
-            .get(CONTENT_RANGE)
-            .is_some_and(|v| v == expected.as_str()),
-        _ => false,
-    };
-    if !valid
-        || response
-            .content_length()
-            .is_some_and(|n| n != total - offset)
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
 pub struct Transfer {
     pub(super) file: Download,
     pub(super) hash: Option<String>,
     path: PathBuf,
     part: PathBuf,
     output: Option<File>,
-    body: Option<Response>,
+    source: Option<Source>,
     bytes: u64,
     started: Instant,
     offset: u64,
@@ -131,6 +105,7 @@ impl Transfer {
         file: &Download,
         path: PathBuf,
         metadata: Metadata,
+        membership: tokio::sync::watch::Sender<Membership>,
     ) -> io::Result<Self> {
         let parent = path.parent().ok_or_else(changed)?;
         if parent.canonicalize()? != parent {
@@ -139,7 +114,7 @@ impl Transfer {
         let part = partial(&path, &file.id);
         let existing = regular(&path)?.is_some();
         let mut output = None;
-        let mut body = None;
+        let mut source = None;
         let total = file.source_size;
         let mut offset = total;
         if existing {
@@ -157,13 +132,7 @@ impl Transfer {
                 return Err(changed());
             }
             if offset < total {
-                let mut request = client.get(metadata.link.ok_or_else(invalid)?);
-                if offset > 0 {
-                    request = request.header(RANGE, format!("bytes={offset}-"))
-                }
-                let response = request.send().await.map_err(network)?;
-                validate_range(&response, offset, total)?;
-                body = Some(response);
+                source = Some(Source::start(client, &metadata, membership, offset, total).await?);
             }
             output = Some(handle);
         }
@@ -173,7 +142,7 @@ impl Transfer {
             path,
             part,
             output,
-            body,
+            source,
             bytes: offset,
             started: Instant::now(),
             offset,
@@ -227,8 +196,8 @@ impl Transfer {
             ));
         }
         let size = self.file.source_size;
-        if let Some(body) = &mut self.body {
-            if let Some(chunk) = body.chunk().await.map_err(network)? {
+        if let Some(source) = &mut self.source {
+            if let Some(chunk) = source.next(self.bytes, size).await? {
                 if chunk.len() as u64 > size - self.bytes {
                     return Err(invalid());
                 }
@@ -241,7 +210,7 @@ impl Transfer {
                     self.progress(DownloadState::Active),
                 ));
             }
-            self.body = None;
+            self.source = None;
         }
         if self.bytes != size {
             return Err(io::Error::other(FailureReason::LocalSizeMismatch));
@@ -295,7 +264,10 @@ impl DownloadTransfer for Transfer {
         })
     }
     async fn stop(&mut self) -> io::Result<()> {
-        self.body = None;
+        if let Some(source) = &mut self.source {
+            source.stop().await;
+        }
+        self.source = None;
         self.output = None;
         if let Some(check) = self.checking.take() {
             let _ = check.await;

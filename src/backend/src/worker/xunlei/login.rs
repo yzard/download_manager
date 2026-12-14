@@ -1,4 +1,4 @@
-use super::{api, changed, invalid};
+use super::{Membership, api, changed, invalid};
 use crate::{
     auth,
     settings::{Settings, XunleiSettings},
@@ -22,6 +22,7 @@ pub struct Xunlei {
     renewal: Arc<Mutex<()>>,
     database: PathBuf,
     pub(super) user_api: String,
+    pub(super) membership: watch::Sender<Membership>,
 }
 
 #[derive(Deserialize)]
@@ -46,7 +47,17 @@ impl Xunlei {
             save_lock,
             database: database.into(),
             renewal: Arc::default(),
+            membership: watch::channel(Membership::default()).0,
             user_api: "https://xluser-ssl.xunlei.com/v1".into(),
+        }
+    }
+
+    pub fn membership(&self, revision: u64) -> Membership {
+        let state = *self.membership.borrow();
+        if state.revision == revision {
+            state.current()
+        } else {
+            Membership::default()
         }
     }
 
@@ -141,7 +152,12 @@ impl Xunlei {
             .get(format!("{}/user/me", self.user_api))
             .bearer_auth(&config.access_token);
         let me = api::read(request).await.map_err(api::ReadError::into_io);
-        let account = match me.and_then(|data| api::account(&data)) {
+        let (account, membership) = match me.and_then(|data| {
+            Ok((
+                api::account(&data)?,
+                Membership::parse(&data, config.auth_version),
+            ))
+        }) {
             Ok(id) => id,
             Err(error) => {
                 // The refresh token may already have rotated. Keep it for another
@@ -158,6 +174,12 @@ impl Xunlei {
             return Err(login_required());
         }
         self.persist(config.clone()).await?;
+        self.membership.send_modify(|old| {
+            *old = Membership {
+                mode: old.mode,
+                ..membership
+            }
+        });
         Ok(config)
     }
 
@@ -207,6 +229,8 @@ impl Xunlei {
             config.account_id = Some(account.clone());
             self.persist(config).await?;
         }
+        self.membership
+            .send_replace(Membership::parse(&me, revision));
         Ok(account)
     }
 }

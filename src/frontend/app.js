@@ -272,6 +272,12 @@ function updateBaseUrlField() {
 
 function renderXunleiLogin() {
   const config = current.xunlei;
+  const member = config.membership;
+  const membership = document.querySelector("#xunlei-membership");
+  membership.hidden = !config.has_tokens;
+  membership.textContent = member?.active
+    ? text("xunleiMember").replace("{time}", new Date(member.expires_at * 1000).toLocaleString(language))
+    : text(member?.expires_at ? "xunleiExpired" : "xunleiStandard");
   const status = document.querySelector("#xunlei-renew-status");
   const failed = downloadStatus.queues.some((q) => q.provider === "xunlei" && q.phase === "login_failed");
   const details = [text(config.auto_refresh ? "xunleiAutomatic" : "xunleiManual")];
@@ -506,6 +512,8 @@ function renderFile(file, row = document.createElement("tr")) {
     showStatusDetail(badge, text("completion_" + file.completion.reason), "remote");
   }
   const queue = downloadStatus.queues.find((entry) => entry.provider === file.provider);
+  const mode = current[file.provider]?.membership?.mode;
+  if (active && mode) showStatusDetail(badge, text("xunleiMode_" + mode));
   renderRetryDetails(badge, file, queue);
   row.classList.toggle("active", active);
 

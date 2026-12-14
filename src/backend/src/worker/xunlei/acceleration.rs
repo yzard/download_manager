@@ -1,0 +1,334 @@
+use super::{
+    api::{Metadata, network},
+    invalid,
+};
+use crate::{auth, worker::FailureReason};
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{CONTENT_RANGE, RANGE},
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::{collections::BTreeMap, io};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct Membership {
+    #[serde(skip)]
+    pub(super) revision: u64,
+    pub active: bool,
+    pub mode: Option<&'static str>,
+    pub expires_at: Option<i64>,
+}
+
+fn expiry(v: &Value) -> Option<i64> {
+    let time = OffsetDateTime::parse(v.as_str()?, &Rfc3339).ok()?;
+    Some(time.unix_timestamp())
+}
+
+impl Membership {
+    pub(super) fn parse(me: &Value, revision: u64) -> Self {
+        // An explicit inactive flag takes precedence over an old list of benefits.
+        let info = me["vip_info"].as_array().filter(|rows| !rows.is_empty());
+        let expires_at = if let Some(rows) = info {
+            rows.iter()
+                .filter(|row| {
+                    let v = &row["is_vip"];
+                    v == "1" || v == 1 || v == true
+                })
+                .filter_map(|row| expiry(&row["expire_time"]))
+                .max()
+        } else {
+            me["vips"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["id"].as_str().is_some_and(|id| id.starts_with("vip")))
+                .filter_map(|row| expiry(&row["expires_at"]))
+                .max()
+        };
+        Self {
+            revision,
+            active: false,
+            mode: None,
+            expires_at,
+        }
+        .current()
+    }
+
+    pub(super) fn current(mut self) -> Self {
+        self.active = self
+            .expires_at
+            .is_some_and(|end| auth::now().is_ok_and(|now| now < end));
+        self
+    }
+}
+
+fn url(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .or_else(|| value["url"].as_str())
+        .filter(|s| !s.is_empty())
+}
+
+// Only use original file representations. The first media is often a transcode.
+pub(super) fn links(data: &Value) -> (Option<String>, Option<String>) {
+    let ordinary = url(&data["web_content_link"]).or_else(|| url(&data["original_url"]));
+    let preferred = url(&data["links"]["application/octet-stream"])
+        .or_else(|| {
+            data["medias"]
+                .as_array()?
+                .iter()
+                .filter(|media| media["is_origin"] == true)
+                .find_map(|media| url(&media["link"]))
+        })
+        .or_else(|| url(&data["url"]))
+        .filter(|link| Some(*link) != ordinary);
+    (ordinary.map(str::to_owned), preferred.map(str::to_owned))
+}
+
+async fn open(
+    client: &Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+    range: bool,
+) -> io::Result<Response> {
+    let mut request = client.get(url);
+    if range {
+        request = request.header(RANGE, format!("bytes={start}-{}", end - 1));
+    } else if start > 0 {
+        request = request.header(RANGE, format!("bytes={start}-"));
+    }
+    let response = request.send().await.map_err(network)?;
+    let valid = match response.status() {
+        StatusCode::OK => start == 0 && end == total && !range,
+        StatusCode::PARTIAL_CONTENT => {
+            let expected = format!("bytes {start}-{}/{total}", end - 1);
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .is_some_and(|v| v == expected.as_str())
+        }
+        _ => false,
+    };
+    if !valid || response.content_length().is_some_and(|n| n != end - start) {
+        return Err(invalid());
+    }
+    Ok(response)
+}
+
+const BLOCK: u64 = 2 * 1024 * 1024;
+const LANES: usize = 4;
+
+// Only the transfer writes to disk. Read ahead at most four blocks and hand
+// them back in order so the existing file length stays a valid resume offset.
+struct Ranges {
+    client: Client,
+    url: String,
+    total: u64,
+    scheduled: u64,
+    jobs: JoinSet<io::Result<(u64, Vec<u8>)>>,
+    ready: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Ranges {
+    fn new(client: &Client, url: &str, offset: u64, total: u64) -> Option<Self> {
+        if total - offset < BLOCK * LANES as u64 {
+            return None;
+        }
+        Some(Self {
+            client: client.clone(),
+            url: url.into(),
+            total,
+            scheduled: offset,
+            jobs: JoinSet::new(),
+            ready: BTreeMap::new(),
+        })
+    }
+
+    async fn next(&mut self, offset: u64) -> io::Result<Vec<u8>> {
+        while self.jobs.len() + self.ready.len() < LANES && self.scheduled < self.total {
+            let start = self.scheduled;
+            let total = self.total;
+            let end = start.saturating_add(BLOCK).min(total);
+            self.scheduled = end;
+            let client = self.client.clone();
+            let url = self.url.clone();
+            self.jobs.spawn(async move {
+                let mut response = open(&client, &url, start, end, total, true).await?;
+                let length = (end - start) as usize;
+                let mut bytes = Vec::with_capacity(length);
+                while let Some(chunk) = response.chunk().await.map_err(network)? {
+                    if chunk.len() > length - bytes.len() {
+                        return Err(invalid());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                if bytes.len() != length {
+                    return Err(invalid());
+                }
+                Ok((start, bytes))
+            });
+        }
+        loop {
+            if let Some(bytes) = self.ready.remove(&offset) {
+                return Ok(bytes);
+            }
+            let (start, bytes) = self
+                .jobs
+                .join_next()
+                .await
+                .ok_or_else(invalid)?
+                .map_err(|_| invalid())??;
+            self.ready.insert(start, bytes);
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.jobs.shutdown().await;
+        self.ready.clear();
+    }
+}
+
+pub(super) struct Source {
+    client: Client,
+    membership: watch::Sender<Membership>,
+    ordinary: Option<String>,
+    preferred: Option<String>,
+    ranges: Option<Ranges>,
+    body: Option<Response>,
+    using_preferred: bool,
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.set_mode(None);
+    }
+}
+
+impl Source {
+    fn set_mode(&self, mode: Option<&'static str>) {
+        self.membership.send_modify(|state| state.mode = mode);
+    }
+
+    pub(super) async fn stop(&mut self) {
+        if let Some(ranges) = &mut self.ranges {
+            ranges.stop().await;
+        }
+    }
+
+    pub(super) async fn start(
+        client: &Client,
+        metadata: &Metadata,
+        membership: watch::Sender<Membership>,
+        offset: u64,
+        total: u64,
+    ) -> io::Result<Self> {
+        let verified = metadata
+            .hash
+            .as_ref()
+            .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let accelerate = membership.borrow().current().active && verified;
+        let preferred = metadata
+            .preferred
+            .clone()
+            .filter(|_| accelerate || metadata.link.is_none());
+        let url = preferred
+            .as_ref()
+            .or(metadata.link.as_ref())
+            .ok_or_else(invalid)?;
+        let ranges = if accelerate {
+            Ranges::new(client, url, offset, total)
+        } else {
+            None
+        };
+        let mut source = Self {
+            client: client.clone(),
+            membership,
+            ordinary: metadata.link.clone(),
+            preferred,
+            ranges,
+            body: None,
+            using_preferred: false,
+        };
+        if source.ranges.is_none() {
+            source.connect(offset, total).await?;
+        } else {
+            source.set_mode(Some("parallel"));
+        }
+        Ok(source)
+    }
+
+    async fn connect(&mut self, offset: u64, total: u64) -> io::Result<()> {
+        let active = self.membership.borrow().current().active;
+        if let Some(url) = &self.preferred
+            && (active || self.ordinary.is_none())
+        {
+            match open(&self.client, url, offset, total, total, false).await {
+                Ok(response) => {
+                    self.using_preferred = true;
+                    self.set_mode(Some("original"));
+                    self.body = Some(response);
+                    return Ok(());
+                }
+                Err(e) if self.ordinary.is_none() => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let url = self.ordinary.as_ref().ok_or_else(invalid)?;
+        self.body = Some(open(&self.client, url, offset, total, total, false).await?);
+        self.using_preferred = false;
+        self.set_mode(Some("standard"));
+        Ok(())
+    }
+
+    pub(super) async fn next(&mut self, offset: u64, total: u64) -> io::Result<Option<Vec<u8>>> {
+        if let Some(ranges) = &mut self.ranges {
+            if offset == total {
+                return Ok(None);
+            }
+            let active = self.membership.borrow().current().active;
+            if active && let Ok(bytes) = ranges.next(offset).await {
+                return Ok(Some(bytes));
+            }
+            ranges.stop().await;
+            self.ranges = None;
+            if self.ordinary.is_some() {
+                self.preferred = None;
+            }
+            eprintln!("xunlei: resuming with a single connection");
+        }
+        loop {
+            if self.using_preferred
+                && offset < total
+                && self.ordinary.is_some()
+                && !self.membership.borrow().current().active
+            {
+                self.preferred = None;
+                self.body = None;
+            }
+            if self.body.is_none() {
+                self.connect(offset, total).await?
+            }
+            let result = self.body.as_mut().ok_or_else(invalid)?.chunk().await;
+            match result {
+                Ok(Some(bytes)) => return Ok(Some(bytes.to_vec())),
+                Ok(None) if offset == total => return Ok(None),
+                _ if self.using_preferred && self.ordinary.is_some() && offset < total => {
+                    self.body = None;
+                    self.preferred = None;
+                }
+                Ok(None) => return Err(io::Error::other(FailureReason::LocalSizeMismatch)),
+                Err(error) => return Err(network(error)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../../tests/backend/src/worker/xunlei/acceleration.rs"]
+mod tests;

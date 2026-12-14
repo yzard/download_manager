@@ -1,4 +1,6 @@
+mod acceleration;
 mod api;
+pub use acceleration::Membership;
 mod login;
 mod transfer;
 
@@ -131,7 +133,14 @@ impl DownloadSession for Session {
         let metadata = self.lookup(file).await?.ok_or_else(changed)?;
         let path = self.destination(&file.path)?;
         crate::settings::prepare_under(&self.root, path.parent().ok_or_else(changed)?)?;
-        Transfer::start(&self.content, file, path, metadata).await
+        Transfer::start(
+            &self.content,
+            file,
+            path,
+            metadata,
+            self.provider.membership.clone(),
+        )
+        .await
     }
     async fn recycle(
         &self,

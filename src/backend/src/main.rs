@@ -34,14 +34,16 @@ use tokio::{
 };
 use web_access::RequestSecurity;
 use worker::{
-    Download, DownloadProvider, QueueAction, QueueError, QueueRequest, WorkerHandle, baidu::Baidu,
-    xunlei::Xunlei,
+    Download, DownloadProvider, QueueAction, QueueError, QueueRequest, WorkerHandle,
+    baidu::Baidu,
+    xunlei::{Membership, Xunlei},
 };
 
 const DATABASE: &str = "/data/download_manager.sqlite3";
 
 #[derive(Clone)]
 struct AppState {
+    xunlei: Xunlei,
     settings: watch::Sender<Settings>,
     base_url_from_env: bool,
     account_access: Arc<RwLock<auth::AccountAccess>>,
@@ -620,6 +622,7 @@ async fn update_download(
 
 #[derive(Serialize)]
 struct XunleiView {
+    membership: Membership,
     #[serde(flatten)]
     provider: ProviderView,
     auto_refresh: bool,
@@ -633,11 +636,15 @@ async fn xunlei_settings(
 ) -> Json<XunleiView> {
     let settings = state.settings.borrow();
     let config = &settings.xunlei;
-    Json(xunlei_view(config))
+    Json(xunlei_view(
+        config,
+        state.xunlei.membership(config.auth_version),
+    ))
 }
 
-fn xunlei_view(config: &XunleiSettings) -> XunleiView {
+fn xunlei_view(config: &XunleiSettings, membership: Membership) -> XunleiView {
     XunleiView {
+        membership,
         auto_refresh: !config.refresh_token.is_empty(),
         expires_at: config.expires_at,
         provider: ProviderView {
@@ -675,7 +682,7 @@ async fn save_xunlei_settings(
     settings
         .validate()
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
-    let view = xunlei_view(&settings);
+    let view = xunlei_view(&settings, state.xunlei.membership(settings.auth_version));
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         storage::save_xunlei(Path::new(DATABASE), &settings).map_err(save_error)?;
@@ -899,8 +906,9 @@ async fn main() -> io::Result<()> {
     let (baidu, worker) = worker::spawn(Baidu, updates.clone());
     let save_lock = Arc::new(Mutex::new(()));
     let xunlei_provider = Xunlei::new(settings.clone(), save_lock.clone(), Path::new(DATABASE));
-    let (xunlei, xl_worker) = worker::spawn(xunlei_provider, updates);
+    let (xunlei, xl_worker) = worker::spawn(xunlei_provider.clone(), updates);
     let state = AppState {
+        xunlei: xunlei_provider,
         settings,
         base_url_from_env,
         account_access: Arc::new(RwLock::new(account_access)),

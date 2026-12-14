@@ -537,7 +537,7 @@ fn settings_preserve_or_clear_refresh_without_exposing_secrets() {
     config.merge(&old, input.clear_refresh);
     assert_eq!(config.refresh_token, "refresh");
     assert_eq!(config.auth_version, 0);
-    let view = serde_json::to_value(crate::xunlei_view(&config)).unwrap();
+    let view = serde_json::to_value(crate::xunlei_view(&config, Membership::default())).unwrap();
     assert_eq!(view["auto_refresh"], true);
     for field in [
         "access_token",
