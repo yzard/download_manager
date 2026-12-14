@@ -1,5 +1,6 @@
 pub mod baidu;
 mod queue;
+pub mod xunlei;
 
 use crate::{
     DATABASE,
@@ -417,13 +418,22 @@ async fn run<P: DownloadProvider>(
                         row.progress.speed = 0;
                         row.last_failure = Some(FailureReason::from(&error));
                     }
+                    if FailureReason::from(&error) == FailureReason::LoginRequired {
+                        scan_result = Err(error);
+                        break;
+                    }
                 }
             }
             let mut snapshot = status.write().await;
             if let Err(error) = &scan_result {
                 eprintln!("{} queue scan failed: {error}", P::ID);
             }
-            snapshot.phase = if scan_result.is_err()
+            snapshot.phase = if scan_result
+                .as_ref()
+                .is_err_and(|e| FailureReason::from(e) == FailureReason::LoginRequired)
+            {
+                "login_failed"
+            } else if scan_result.is_err()
                 || snapshot
                     .files
                     .iter()

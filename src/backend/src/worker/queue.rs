@@ -50,7 +50,7 @@ pub(super) struct Queue<'a, P: DownloadProvider> {
     pub database: &'a Path,
 }
 
-fn task_id(provider: &str, account: &str, file: &str, path: &str, size: u64) -> String {
+pub(super) fn task_id(provider: &str, account: &str, file: &str, path: &str, size: u64) -> String {
     let mut hash = Sha256::new();
     for part in [provider, account, file, path] {
         hash.update((part.len() as u64).to_be_bytes());

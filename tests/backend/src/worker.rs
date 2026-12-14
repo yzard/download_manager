@@ -165,6 +165,7 @@ async fn one_shared_queue_pauses_resumes_and_reconciles_external_removals() {
     let (sender, receiver) = mpsc::channel(16);
     let (settings, updates) = watch::channel(Settings {
         baidu: Default::default(),
+        xunlei: Default::default(),
         general: Default::default(),
     });
     let worker = tokio::spawn({
@@ -269,6 +270,7 @@ async fn retry_keeps_the_last_progress_and_error_until_the_next_attempt() {
     })));
     let (_sender, settings) = watch::channel(Settings {
         baidu: Default::default(),
+        xunlei: Default::default(),
         general: Default::default(),
     });
     let status = RwLock::new(Snapshot::default());
@@ -335,6 +337,7 @@ async fn completed_history_is_loaded_after_restart_and_missing_files_are_archive
     })));
     let (_sender, settings) = watch::channel(Settings {
         baidu: Default::default(),
+        xunlei: Default::default(),
         general: Default::default(),
     });
     let status = RwLock::new(Snapshot::default());

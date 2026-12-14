@@ -103,3 +103,21 @@ fn migrates_version_one_without_losing_account_or_baidu_settings() {
     assert!(access.setup_mode().is_none());
     assert_eq!(access.account.unwrap().password_hash, "existing-hash");
 }
+
+#[test]
+fn xunlei_settings_survive_v9_migration_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.db");
+    let conn = connect(&path).unwrap();
+    conn.execute_batch("DROP TABLE xunlei_settings; PRAGMA user_version=9;")
+        .unwrap();
+    drop(conn);
+    let mut settings = load_xunlei(&path).unwrap();
+    assert!(!settings.delete_after_download && !settings.delete_on_remove);
+    settings.access_token = "secret".into();
+    settings.monitor_directory = "/watch".into();
+    settings.delete_on_remove = true;
+    save_xunlei(&path, &settings).unwrap();
+    assert!(load_xunlei(&path).unwrap() == settings);
+    assert!(!load_baidu(&path).unwrap().delete_on_remove);
+}

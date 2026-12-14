@@ -3,9 +3,19 @@ import { translate } from "./locale.js";
 const baseUrl = new URL(".", import.meta.url);
 
 const dialog = document.querySelector("#settings");
-const form = document.querySelector("#settings-form");
+const providers = {
+  baidu: document.querySelector("#settings-form"),
+  xunlei: document.querySelector("#xunlei-form"),
+};
+for (const [provider, form] of Object.entries(providers)) {
+  const fields = document.querySelector("#provider-options").content.cloneNode(true);
+  for (const node of fields.querySelectorAll("[id]")) node.id = node.id.replace("provider-", provider + "-");
+  for (const node of fields.querySelectorAll("[aria-describedby]")) {
+    node.setAttribute("aria-describedby", node.getAttribute("aria-describedby").replace("provider-", provider + "-"));
+  }
+  form.querySelector(".provider-options").replaceWith(fields);
+}
 const generalForm = document.querySelector("#general-settings-form");
-const settingsDescription = document.querySelector("#settings-description");
 const settingsButton = document.querySelector("#open-settings");
 const rows = document.querySelector("#downloads");
 const queueError = document.querySelector("#queue-error");
@@ -111,6 +121,7 @@ function applyLanguage(next) {
     showMessage(element, element.dataset.message);
   }
   if (current) renderDownloads();
+  if (dialog.open && current) renderXunleiLogin();
 }
 
 function showSession(next, message) {
@@ -243,7 +254,7 @@ document.querySelector("#logout").addEventListener("click", async () => {
 });
 
 function resetSettingsForms() {
-  for (const settingsForm of [generalForm, form]) {
+  for (const settingsForm of [generalForm, ...Object.values(providers)]) {
     settingsForm.reset();
     showMessage(settingsForm.querySelector(".error"), "");
     settingsForm.querySelector('[data-text="settingsSaved"]').hidden = true;
@@ -259,19 +270,36 @@ function updateBaseUrlField() {
   showMessage(document.querySelector("#base-url-help"), message);
 }
 
+function renderXunleiLogin() {
+  const config = current.xunlei;
+  const status = document.querySelector("#xunlei-renew-status");
+  const failed = downloadStatus.queues.some((q) => q.provider === "xunlei" && q.phase === "login_failed");
+  const details = [text(config.auto_refresh ? "xunleiAutomatic" : "xunleiManual")];
+  if (failed) details.unshift(text("xunleiReauth"));
+  if (Number.isFinite(config.expires_at)) {
+    const time = new Date(config.expires_at * 1000).toLocaleString(language);
+    details.push(text("xunleiExpiry").replace("{time}", time));
+  }
+  status.textContent = details.join(" · ");
+  document.querySelector("#xunlei-clear").hidden = !config.auto_refresh;
+}
+
 function openSettings() {
   if (dialog.open || !general || !current) return;
   resetSettingsForms();
   generalForm.elements.download_directory.value = general.download_directory;
   generalForm.elements.language.value = general.language;
   updateBaseUrlField();
-  form.elements.monitor_directory.value = current.monitor_directory || "";
-  form.elements.check_interval_seconds.value = current.check_interval_seconds;
-  form.elements.delete_after_download.checked = current.delete_after_download;
-  form.elements.delete_on_remove.checked = current.delete_on_remove;
-  form.elements.bduss.required = !current.has_tokens;
-  form.elements.stoken.required = !current.has_tokens;
-  showMessage(settingsDescription, current.has_tokens ? "keepTokens" : "enterTokens");
+  for (const [provider, form] of Object.entries(providers)) {
+    const config = current[provider];
+    form.elements.monitor_directory.value = config.monitor_directory;
+    form.elements.check_interval_seconds.value = config.check_interval_seconds;
+    form.elements.delete_after_download.checked = config.delete_after_download;
+    form.elements.delete_on_remove.checked = config.delete_on_remove;
+    for (const field of form.querySelectorAll('input[type="password"]')) field.required = !config.has_tokens && field.name !== "refresh_token";
+    showMessage(form.querySelector(".help[id]"), config.has_tokens ? "keepTokens" : provider === "baidu" ? "enterTokens" : "");
+  }
+  renderXunleiLogin();
   dialog.showModal();
 }
 
@@ -287,26 +315,36 @@ bindForm(generalForm, async (payload) => {
   applyLanguage(general.language);
 });
 
-bindForm(form, async (payload) => {
-  const check_interval_seconds = Number(payload.check_interval_seconds);
-  const delete_after_download = form.elements.delete_after_download.checked;
-  const delete_on_remove = form.elements.delete_on_remove.checked;
-  await submitJson("/api/v1/baidu/save-settings", {...payload, check_interval_seconds, delete_after_download, delete_on_remove});
-  current.monitor_directory = payload.monitor_directory.trim();
-  current.check_interval_seconds = check_interval_seconds;
-  current.delete_after_download = delete_after_download;
-  current.delete_on_remove = delete_on_remove;
-  const queue = downloadStatus?.queues.find((entry) => entry.provider === "baidu");
-  if (queue) queue.delete_on_remove = delete_on_remove;
-  current.has_tokens = true;
-  current.setup_required = false;
-  for (const token of [form.elements.bduss, form.elements.stoken]) {
-    token.value = "";
-    token.required = false;
-  }
-  showMessage(settingsDescription, "keepTokens");
-  renderDownloads();
-});
+for (const [provider, form] of Object.entries(providers)) {
+  bindForm(form, async (payload) => {
+    const options = {
+      monitor_directory: payload.monitor_directory.trim(),
+      check_interval_seconds: Number(payload.check_interval_seconds),
+      delete_after_download: form.elements.delete_after_download.checked,
+      delete_on_remove: form.elements.delete_on_remove.checked,
+    };
+    if (provider === "xunlei") payload.clear_refresh = form.elements.clear_refresh.checked;
+    const response = await submitJson(`/api/v1/${provider}/save-settings`, {...payload, ...options});
+    if (provider === "xunlei") {
+      current.xunlei = await response.json();
+      form.elements.clear_refresh.checked = false;
+      renderXunleiLogin();
+    }
+    Object.assign(current[provider], options, {has_tokens: true, setup_required: false});
+    const queue = downloadStatus?.queues.find((entry) => entry.provider === provider);
+    if (queue) queue.delete_on_remove = options.delete_on_remove;
+    for (const token of form.querySelectorAll('input[type="password"]')) {
+      token.value = "";
+      token.required = false;
+    }
+    showMessage(form.querySelector(".help[id]"), "keepTokens");
+    renderDownloads();
+  });
+}
+
+function setupRequired() {
+  return Object.values(current).every((config) => config.setup_required);
+}
 
 dialog.addEventListener("close", resetSettingsForms);
 
@@ -601,11 +639,16 @@ function renderSummary(pending, downloaded, showCompleted) {
 
 function renderDownloads() {
   if (!current || !downloadStatus) return;
-  const queue = downloadStatus.queues.find((entry) => entry.phase === "downloading") ?? downloadStatus.queues[0];
+  const queues = downloadStatus.queues.filter((entry) => !current[entry.provider]?.setup_required);
+  const queue = ["login_failed", "download_failed", "downloading", "checking", "idle"]
+    .map((phase) => queues.find((entry) => entry.phase === phase)).find(Boolean) ?? downloadStatus.queues[0];
   const phase = "phase_" + queue?.phase;
   if (text(phase)) showPhase(phase, queue.phase, queue.next_check_at);
   else showPhase("starting", "connecting");
-  monitor.textContent = current.monitor_directory || text("noMonitorDirectory");
+  monitor.textContent = queues.map((entry) => {
+    const label = text(entry.provider) + " " + current[entry.provider].monitor_directory;
+    return queues.length > 1 ? label + " · " + text("phase_" + entry.phase) : label;
+  }).join("  /  ") || text("noMonitorDirectory");
   monitor.title = monitor.textContent;
   const pending = downloadStatus.files.filter((file) => !file.completion);
   const showCompleted = filterValue() === "all";
@@ -621,7 +664,7 @@ function renderDownloads() {
   }
   for (const row of previous.values()) row.remove();
   emptyState.hidden = files.length > 0;
-  showMessage(empty, current.setup_required ? "saveToStart" : "noDownloads");
+  showMessage(empty, setupRequired() ? "saveToStart" : "noDownloads");
 }
 
 async function refresh() {
@@ -634,23 +677,24 @@ async function refresh() {
     }
     if (!session?.username) return;
     const generation = sessionGeneration;
-    const [response, downloadsResponse] = await Promise.all([
+    const [response, xunleiResponse, downloadsResponse] = await Promise.all([
       postJson("/api/v1/baidu/settings", {}),
+      postJson("/api/v1/xunlei/settings", {}),
       postJson("/api/v1/downloads/status", {include_completed: filterValue() === "all"}),
     ]);
     if (generation !== sessionGeneration) return;
-    if (response.status === 401 || downloadsResponse.status === 401) {
+    if (response.status === 401 || xunleiResponse.status === 401 || downloadsResponse.status === 401) {
       await refreshSession("sessionExpired", true);
       return;
     }
-    if (!response.ok || !downloadsResponse.ok) throw new Error();
-    const [next, nextDownloads] = await Promise.all([response.json(), downloadsResponse.json()]);
+    if (!response.ok || !xunleiResponse.ok || !downloadsResponse.ok) throw new Error();
+    const [baidu, xunlei, nextDownloads] = await Promise.all([response.json(), xunleiResponse.json(), downloadsResponse.json()]);
     if (generation !== sessionGeneration || dialog.open || passwordDialog.open) return;
-    current = next;
+    current = {baidu, xunlei};
     downloadStatus = nextDownloads;
     settingsButton.disabled = false;
     renderDownloads();
-    if (current.setup_required && !setupShown) {
+    if (setupRequired() && !setupShown) {
       setupShown = true;
       openSettings();
     }

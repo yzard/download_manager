@@ -1,0 +1,309 @@
+use super::{Session, changed, invalid};
+use crate::{
+    settings::XunleiSettings,
+    worker::{Download, FailureReason, RemoteFile},
+};
+use reqwest::{Client, RequestBuilder, Response, header::HeaderMap};
+use serde_json::Value;
+use std::{collections::HashSet, io, time::Duration};
+
+pub(super) const FILES: &str = "https://api-pan.xunlei.com/drive/v1/files";
+
+pub(super) fn network(error: reqwest::Error) -> io::Error {
+    io::Error::other(if error.is_timeout() {
+        FailureReason::Timeout
+    } else {
+        FailureReason::Network
+    })
+}
+
+pub(super) fn client(config: &XunleiSettings) -> io::Result<Client> {
+    let mut headers = HeaderMap::new();
+    for (key, value) in [
+        ("x-captcha-token", config.captcha_token.clone()),
+        ("x-client-id", config.client_id.clone()),
+        ("x-device-id", config.device_id.clone()),
+    ] {
+        let mut header = reqwest::header::HeaderValue::from_str(&value).map_err(|_| invalid())?;
+        header.set_sensitive(true);
+        headers.insert(key, header);
+    }
+    Client::builder()
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(network)
+}
+
+async fn send(request: RequestBuilder) -> io::Result<Response> {
+    let response = request.send().await.map_err(network)?;
+    match response.status().as_u16() {
+        200..=299 => Ok(response),
+        401 | 403 => Err(io::Error::other(FailureReason::LoginRequired)),
+        _ => Err(invalid()),
+    }
+}
+
+pub(super) enum ReadError {
+    Expired,
+    Other(io::Error),
+}
+
+impl ReadError {
+    pub(super) fn into_io(self) -> io::Error {
+        match self {
+            Self::Expired => super::login::login_required(),
+            Self::Other(e) => e,
+        }
+    }
+}
+
+pub(super) async fn read(request: RequestBuilder) -> Result<Value, ReadError> {
+    let response = request
+        .send()
+        .await
+        .map_err(|e| ReadError::Other(network(e)))?;
+    let status = response.status();
+    let data = response.json::<Value>().await.unwrap_or(Value::Null);
+    let code = data["error_code"].as_i64();
+    if code == Some(9) || data["error"] == "captcha_invalid" {
+        return Err(ReadError::Other(super::login::login_required()));
+    }
+    if status == 401 || matches!(code, Some(4122 | 4121 | 10 | 16)) {
+        return Err(ReadError::Expired);
+    }
+    if status == 403 {
+        return Err(ReadError::Other(super::login::login_required()));
+    }
+    if !status.is_success() {
+        return Err(ReadError::Other(invalid()));
+    }
+    validate(data).map_err(ReadError::Other)
+}
+
+pub(super) async fn decode(response: Response) -> io::Result<Value> {
+    validate(response.json().await.map_err(|_| invalid())?)
+}
+
+fn validate(data: Value) -> io::Result<Value> {
+    if !data.is_object()
+        || data.get("error").is_some_and(|v| v != "" && v != "success")
+        || data.get("error_code").is_some_and(|v| v != 0)
+    {
+        return Err(invalid());
+    }
+    Ok(data)
+}
+
+pub(super) fn account(me: &Value) -> io::Result<String> {
+    let id = me
+        .get("id")
+        .or_else(|| me.get("user_id"))
+        .ok_or_else(invalid)?;
+    id.as_str()
+        .map(str::to_owned)
+        .or_else(|| id.as_u64().map(|n| n.to_string()))
+        .filter(|id| !id.trim().is_empty() && id != "0")
+        .ok_or_else(invalid)
+}
+
+fn field<'a>(v: &'a Value, key: &str) -> io::Result<&'a str> {
+    v[key].as_str().ok_or_else(invalid)
+}
+
+pub(super) struct Entry {
+    id: String,
+    name: String,
+    size: Option<u64>,
+}
+
+impl Entry {
+    fn parse(v: &Value, parent: &str) -> io::Result<Self> {
+        let id = field(v, "id")?;
+        let name = field(v, "name")?;
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            || !XunleiSettings::valid_name(name)
+            || field(v, "parent_id")? != parent
+            || v["trashed"] != false
+            || v["phase"] != "PHASE_TYPE_COMPLETE"
+        {
+            return Err(invalid());
+        }
+        let size = match field(v, "kind")? {
+            "drive#folder" => None,
+            "drive#file" => Some(
+                v["size"]
+                    .as_u64()
+                    .or_else(|| v["size"].as_str()?.parse().ok())
+                    .ok_or_else(invalid)?,
+            ),
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            id: id.into(),
+            name: name.into(),
+            size,
+        })
+    }
+}
+
+pub(super) struct Metadata {
+    pub link: Option<String>,
+    pub hash: Option<String>,
+}
+
+impl Session {
+    async fn get(&self, request: RequestBuilder) -> io::Result<Value> {
+        self.provider
+            .get(&self.api, request, self.config.auth_version)
+            .await
+    }
+
+    async fn children(&self, parent: &str) -> io::Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        let mut names = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut pages = HashSet::new();
+        let mut token = String::new();
+        loop {
+            let page = self
+                .get(self.api.get(&self.files).query(&[
+                    ("space", ""),
+                    ("__type", "drive"),
+                    ("refresh", "true"),
+                    ("__sync", "true"),
+                    ("with_audit", "true"),
+                    ("parent_id", parent),
+                    ("page_token", &token),
+                    ("limit", "100"),
+                    (
+                        "filters",
+                        r#"{"phase":{"eq":"PHASE_TYPE_COMPLETE"},"trashed":{"eq":false}}"#,
+                    ),
+                ]))
+                .await?;
+            for item in page["files"].as_array().ok_or_else(invalid)? {
+                let entry = Entry::parse(item, parent)?;
+                if !names.insert(entry.name.clone()) || !ids.insert(entry.id.clone()) {
+                    return Err(invalid());
+                }
+                entries.push(entry);
+            }
+            token = field(&page, "next_page_token")?.to_owned();
+            if token.is_empty() {
+                return Ok(entries);
+            }
+            if !pages.insert(token.clone()) {
+                return Err(invalid());
+            }
+        }
+    }
+
+    async fn folder(&self, path: &str) -> io::Result<Option<String>> {
+        let mut parent = String::new();
+        for part in path.split('/').filter(|s| !s.is_empty()) {
+            let Some(e) = self
+                .children(&parent)
+                .await?
+                .into_iter()
+                .find(|e| e.name == part)
+            else {
+                return Ok(None);
+            };
+            if e.size.is_some() {
+                return Err(changed());
+            }
+            parent = e.id;
+        }
+        Ok(Some(parent))
+    }
+
+    pub(super) async fn scan(&self) -> io::Result<Vec<RemoteFile>> {
+        let root = &self.config.monitor_directory;
+        let Some(id) = self.folder(root).await? else {
+            return Ok(vec![]);
+        };
+        let mut seen = HashSet::from([id.clone()]);
+        let mut stack = vec![(id, root.trim_end_matches('/').to_owned())];
+        let mut files = Vec::new();
+        while let Some((parent, prefix)) = stack.pop() {
+            for entry in self.children(&parent).await? {
+                let path = format!("{prefix}/{}", entry.name);
+                if path.len() > 4096 || !seen.insert(entry.id.clone()) {
+                    return Err(invalid());
+                }
+                match entry.size {
+                    Some(size) => files.push(RemoteFile {
+                        id: entry.id,
+                        path,
+                        size,
+                        local_progress: None,
+                    }),
+                    None => stack.push((entry.id, path)),
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    pub(super) async fn lookup(&self, file: &Download) -> io::Result<Option<Metadata>> {
+        self.destination(&file.path)?;
+        let (parent, name) = file.path.rsplit_once('/').ok_or_else(invalid)?;
+        let Some(parent_id) = self.folder(parent).await? else {
+            return Ok(None);
+        };
+        let children = self.children(&parent_id).await?;
+        let Some(entry) = children.iter().find(|e| e.name == name) else {
+            return Ok(None);
+        };
+        if entry.id != file.remote_id || entry.size != Some(file.source_size) {
+            return Err(changed());
+        }
+        let data = self
+            .get(
+                self.api
+                    .get(format!("{}/{}", self.files, entry.id))
+                    .query(&[("space", "")]),
+            )
+            .await?;
+        let fresh = Entry::parse(&data, &parent_id)?;
+        if fresh.id != entry.id || fresh.name != name || fresh.size != entry.size {
+            return Err(changed());
+        }
+        let link = &data["web_content_link"];
+        Ok(Some(Metadata {
+            link: link
+                .as_str()
+                .or_else(|| link["url"].as_str())
+                .map(str::to_owned),
+            hash: data["hash"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }))
+    }
+
+    pub(super) async fn trash(&self, file: &Download) -> io::Result<()> {
+        let url = format!("{}/{}/trash", self.files, file.remote_id);
+        let response = send(
+            self.api
+                .patch(url)
+                .bearer_auth(self.provider.latest(self.config.auth_version)?.access_token)
+                .query(&[("space", "")])
+                .json(&serde_json::json!({})),
+        )
+        .await?;
+        if response.status() != 204 {
+            decode(response).await?;
+        }
+        if self.lookup(file).await?.is_some() {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}

@@ -1,6 +1,6 @@
 # Download Manager
 
-Download Manager 提供 Rust API 和 JavaScript 页面，显示下载文件、进度、速度、队列和来源。当前支持百度网盘，使用 [BaiduPCS-Go v4.0.2](https://github.com/qjfoidnh/BaiduPCS-Go/releases/tag/v4.0.2) 下载。迅雷将在后续版本接入。
+Download Manager 提供 Rust API 和 JavaScript 页面，显示下载文件、进度、速度、队列和来源。百度网盘通过 [BaiduPCS-Go v4.0.2](https://github.com/qjfoidnh/BaiduPCS-Go/releases/tag/v4.0.2) 下载。迅雷云盘使用内置的 Rust 客户端（实验性）。两者可独立配置，每个网盘同时下载一个文件。
 
 ## 构建和发布
 
@@ -83,7 +83,7 @@ docker compose -f /data/docker/4_torrent.yaml up -d --no-deps download_manager
 
 在局域网浏览器打开 `http://192.168.1.10:8085`。将示例地址替换为你的 NAS 地址，并把相同的主机和端口填入 `WEB_ALLOWED_HOSTS`。多个地址用逗号分隔。按网页提示创建账号或登录。
 
-网页使用 POST 接口。登录、下载队列和百度设置分别位于 `/api/v1/auth/`、`/api/v1/downloads/` 和 `/api/v1/baidu/` 下。浏览器会话需要同源请求。
+网页使用 POST 接口。登录、下载队列、百度设置和迅雷设置分别位于 `/api/v1/auth/`、`/api/v1/downloads/`、`/api/v1/baidu/` 和 `/api/v1/xunlei/` 下。浏览器会话需要同源请求。
 
 让 Caddy 终止 TLS 并负责 HTTP 跳转。在 Download Manager 中设置 `WEB_HTTPS_HOST` 为浏览器访问的域名。Caddy 保留 Host，并转发 `X-Forwarded-Proto: https`。应用会校验域名和转发协议，使用 Secure Cookie，并对写请求校验同源。
 
@@ -112,7 +112,7 @@ reverse_proxy @downloadManager download_manager:8080
 
 ## 百度专属设置
 
-登录后，如果缺少 Token，网页会自动打开设置窗口。在“百度网盘”区域填写以下内容。
+登录后，如果两个网盘都未配置，网页会自动打开设置窗口。在“百度网盘”区域填写以下内容。
 
 - `BDUSS` 和 `STOKEN` 是百度网盘的登录凭据。
 - 网盘监控目录是百度网盘上的绝对路径，例如 `/NAS下载`。
@@ -123,11 +123,33 @@ reverse_proxy @downloadManager download_manager:8080
 
 获取百度 Token 时，先在电脑浏览器登录 [百度网盘](https://pan.baidu.com/)。在 Chrome 或 Edge 中按 `F12`，打开“应用程序 → Cookie → https://pan.baidu.com”，复制 `BDUSS` 和 `STOKEN` 的完整值。`STOKEN` 的名称为大写。[BaiduPCS-Go 登录说明](https://github.com/qjfoidnh/BaiduPCS-Go#登录百度帐号)
 
-Download Manager 每次下载一个文件。非会员用户可以把单个文件的下载线程数设为 1。这个设置由 BaiduPCS-Go 保存在 `/config/pcs_config.json` 中。
+百度队列每次下载一个文件。非会员用户可以把单个文件的下载线程数设为 1。这个设置由 BaiduPCS-Go 保存在 `/config/pcs_config.json` 中。
 
 ```sh
 docker compose -f /data/docker/4_torrent.yaml run --rm --no-deps download_manager config set -max_parallel 1
 ```
+
+## 迅雷云盘设置（实验性）
+
+内置客户端用于把迅雷云盘中的普通文件下载到本地。只使用迅雷时可以留空百度设置。当前依赖非公开接口，尚未通过真实账号验证。首次使用建议选一个只含测试文件的目录，保持两项回收设置关闭。
+
+1. 在电脑浏览器登录迅雷云盘。打开开发者工具的「网络」面板，进入云盘目录，找到发往 `api-pan.xunlei.com/drive/v1/files` 的文件列表请求。
+2. 在 Download Manager 的「设置 → 迅雷云盘」中分别填写该请求的 `Authorization`、`X-Captcha-Token`、`X-Device-Id` 和 `X-Client-Id`。可以保留 Authorization 的 `Bearer ` 前缀。仅填写自己的会话信息，请勿分享请求头、截图或数据库。凭据存入 SQLite，设置页不会回显。已有凭据留空时保留原值。
+3. 填写云盘绝对路径和扫描间隔（默认 300 秒）并保存。例如监控 `/我的云盘/迅雷下载` 时，`/我的云盘/迅雷下载/子目录/a.txt` 会保存到配置的本地目录下的 `迅雷下载/子目录/a.txt`。两个网盘共用本地保存位置，建议使用不同的监控目录名，避免同名冲突。
+
+### 自动续期（可选）
+
+如果同一网页版会话在 `xluser-ssl.xunlei.com/v1/auth/token` 的成功响应中提供 `refresh_token`，可以把最新的值填到「Refresh Token」。如果没有，保持该字段为空，登录失效后手动更新。请勿填写账号密码、其他账号的令牌或第三方客户端密钥。该功能只尝试使用无需客户端密钥的刷新流程，具体是否可用取决于迅雷当前的授权策略。浏览器和 NAS 共用一次性刷新令牌时，任一端轮换令牌都可能使另一端需要重新登录。
+
+首次绑定须使用有效的 Authorization 确认账号，首次导入请求头时无法确定到期时间。读取接口报告访问令牌失效后，客户端会尝试续期并重试读取一次。成功续期后，客户端保存新令牌和到期时间，在下一次读取时若有效期不足 60 秒就提前刷新。服务重启后继续使用保存的凭据。不会自动重发回收请求。
+
+更换 Authorization、设备或客户端时，本地会清除旧刷新令牌，请同时填写对应的新值。也可以勾选「保存时清除刷新令牌」关闭续期。若出现验证码或二次验证提示，请在迅雷网页版完成验证，更新凭据后保存。登录失败会保留队列。
+
+### 迅雷下载与回收
+
+每次扫描读取所有分页和子目录，按字节记录文件大小。下载使用 HTTPS 原文件链接。断点文件名以 `.xunlei-part-` 开头，服务器必须支持 HTTP Range 才能续传。保存位置需要支持硬链接，以便在不覆盖已有文件的情况下发布下载结果。校验失败的内容保留为 `.corrupt` 文件。
+
+「下载完成后删除云端原文件」和「移除任务时也删除云端原文件」默认都关闭。前者只在新下载的本地文件通过大小和 GCID 校验，且云端文件身份再次确认后才移入回收站。缺少校验值或跳过已有文件时保留原件。后者也会回收尚未下载完的原件，结果不明确时任务保持暂停。回收按文件 ID 发起，身份检查与回收之间仍可能发生云端移动。
 
 ## 自动下载和续传
 

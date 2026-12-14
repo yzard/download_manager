@@ -2,11 +2,11 @@ pub mod accounts;
 pub mod download_queue;
 pub mod download_records;
 
-use crate::settings::{BaiduSettings, GeneralSettings, Language};
+use crate::settings::{BaiduSettings, GeneralSettings, Language, XunleiSettings};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
 
-const SCHEMA_VERSION: u32 = 9;
+const SCHEMA_VERSION: u32 = 10;
 
 const LOAD_BAIDU: &str = "
 SELECT bduss
@@ -75,7 +75,7 @@ fn connect(path: &Path) -> io::Result<Connection> {
         let version = schema_version(&transaction)?;
         match version {
             0 => transaction.execute_batch(include_str!("../schema.sql")),
-            1..=8 => {
+            1..=9 => {
                 for (target, migration) in [
                     (
                         2,
@@ -94,6 +94,7 @@ fn connect(path: &Path) -> io::Result<Connection> {
                         9,
                         include_str!("../migrations/009_download_record_sizes.sql"),
                     ),
+                    (10, include_str!("../migrations/010_xunlei.sql")),
                 ] {
                     if version < target {
                         transaction
@@ -225,6 +226,31 @@ fn write_baidu(
         )
         .map(|count| count == 1)
         .map_err(io::Error::other)
+}
+
+pub fn load_xunlei(path: &Path) -> io::Result<XunleiSettings> {
+    let config: Option<String> = connect(path)?
+        .query_row(
+            "SELECT configuration FROM xunlei_settings WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    match config {
+        Some(json) => {
+            serde_json::from_str(&json).map_err(|_| io::Error::other("Invalid Xunlei settings"))
+        }
+        None => Ok(XunleiSettings {
+            check_interval_seconds: crate::settings::DEFAULT_CHECK_INTERVAL_SECONDS,
+            ..Default::default()
+        }),
+    }
+}
+
+pub fn save_xunlei(path: &Path, settings: &XunleiSettings) -> io::Result<()> {
+    connect(path)?.execute("INSERT INTO xunlei_settings(singleton,configuration) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET configuration=excluded.configuration",[serde_json::to_string(settings)?]).map_err(io::Error::other)?;
+    Ok(())
 }
 
 #[cfg(test)]

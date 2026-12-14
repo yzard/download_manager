@@ -82,7 +82,7 @@
     <section id="downloads-panel" aria-labelledby="downloads-title" class="panel" hidden>
       <div class="panel-header">
         <div class="panel-title">
-          <h2 id="downloads-title" data-text="downloads">百度网盘下载</h2>
+          <h2 id="downloads-title" data-text="downloads">网盘下载</h2>
           <p class="monitor-path">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
             <span class="monitor-label" data-text="monitorDirectory">网盘监控目录</span>
@@ -194,16 +194,7 @@
             <label class="field">BDUSS <input class="mono" name="bduss" type="password" spellcheck="false" maxlength="4096"></label>
             <label class="field">STOKEN <input class="mono" name="stoken" type="password" spellcheck="false" maxlength="4096"></label>
           </div>
-          <div class="field-grid interval">
-            <label class="field"><span data-text="monitorDirectory">网盘监控目录</span> <input class="mono" name="monitor_directory" required spellcheck="false" placeholder="/NAS下载" maxlength="4096"></label>
-            <label class="field"><span data-text="checkInterval">检查间隔（秒）</span> <input name="check_interval_seconds" type="number" min="1" max="4294967295" step="1" required></label>
-          </div>
-          <h3 class="subsection-title" data-text="cloudRecycling">云端回收站</h3>
-          <p class="help" data-text="recycleDefaultsOff">两项默认关闭。原文件会移到百度网盘回收站。</p>
-          <label class="switch-option"><input name="delete_after_download" type="checkbox" role="switch" aria-describedby="baidu-recycle-help"> <span data-text="deleteAfterDownload">下载完成后删除云端原文件</span></label>
-          <p class="switch-help" id="baidu-recycle-help" data-text="deleteAfterDownloadHelp">本地文件通过完整性校验后，原文件会移到百度网盘回收站。</p>
-          <label class="switch-option"><input name="delete_on_remove" type="checkbox" role="switch" aria-describedby="baidu-remove-help"> <span data-text="deleteOnRemove">移除任务时也删除云端原文件</span></label>
-          <p class="switch-help warning" id="baidu-remove-help" data-text="deleteOnRemoveHelp">点击任务旁的叉号时，原文件会移到百度网盘回收站，即使下载尚未完成。</p>
+          <div class="provider-options"></div>
           <div class="form-footer">
             <p class="error" role="alert"></p>
             <p class="form-status" role="status" hidden data-text="settingsSaved">设置已保存。</p>
@@ -211,6 +202,43 @@
           </div>
         </fieldset>
       </form>
+
+      <form id="xunlei-form" autocomplete="off">
+        <fieldset class="settings-section">
+          <legend><span data-text="xunlei">迅雷云盘</span></legend>
+          <p class="help" data-text="xunleiHelp">登录迅雷云盘网页版，在浏览器的「网络」面板找到 drive/v1/files 请求，填写下面四个请求头。</p>
+          <p class="help" id="xunlei-description"></p>
+          <div class="field-grid">
+            <label class="field">Authorization <input class="mono" name="access_token" type="password" maxlength="4096"></label>
+            <label class="field">X-Captcha-Token <input class="mono" name="captcha_token" type="password" maxlength="4096"></label>
+            <label class="field">X-Device-Id <input class="mono" name="device_id" type="password" maxlength="4096"></label>
+            <label class="field">X-Client-Id <input class="mono" name="client_id" type="password" maxlength="4096"></label>
+          </div>
+          <h3 class="subsection-title" data-text="xunleiRenew">自动续期（可选）</h3>
+          <p class="help" id="xunlei-renew-status" role="status"></p>
+          <label class="field">Refresh Token <input class="mono" name="refresh_token" type="password" maxlength="4096" aria-describedby="xunlei-renew-help"></label>
+          <p class="help" id="xunlei-renew-help" data-text="xunleiRenewHelp">可填写同一会话的刷新令牌。更换 Authorization、设备或客户端时，请重新填写刷新令牌，否则将关闭续期。需要验证码时请回到迅雷完成验证。</p>
+          <label class="switch-option" id="xunlei-clear" hidden><input name="clear_refresh" type="checkbox"> <span data-text="xunleiClear">保存时清除刷新令牌</span></label>
+          <div class="provider-options"></div>
+          <div class="form-footer">
+            <p class="error" role="alert"></p>
+            <p class="form-status" role="status" hidden data-text="settingsSaved">设置已保存。</p>
+            <div class="actions"><button class="primary" type="submit" data-text="saveXunlei">保存迅雷设置</button></div>
+          </div>
+        </fieldset>
+      </form>
+      <template id="provider-options">
+          <div class="field-grid interval">
+            <label class="field"><span data-text="monitorDirectory">网盘监控目录</span> <input class="mono" name="monitor_directory" required spellcheck="false" placeholder="/NAS下载" maxlength="4096"></label>
+            <label class="field"><span data-text="checkInterval">检查间隔（秒）</span> <input name="check_interval_seconds" type="number" min="1" max="4294967295" step="1" required></label>
+          </div>
+          <h3 class="subsection-title" data-text="cloudRecycling">云端回收站</h3>
+          <p class="help" data-text="recycleDefaultsOff">两项默认关闭。原文件会移到网盘回收站。</p>
+          <label class="switch-option"><input name="delete_after_download" type="checkbox" role="switch" aria-describedby="provider-recycle-help"> <span data-text="deleteAfterDownload">下载完成后删除云端原文件</span></label>
+          <p class="switch-help" id="provider-recycle-help" data-text="deleteAfterDownloadHelp">本地文件通过完整性校验后，原文件会移到网盘回收站。</p>
+          <label class="switch-option"><input name="delete_on_remove" type="checkbox" role="switch" aria-describedby="provider-remove-help"> <span data-text="deleteOnRemove">移除任务时也删除云端原文件</span></label>
+          <p class="switch-help warning" id="provider-remove-help" data-text="deleteOnRemoveHelp">点击任务旁的叉号时，原文件会移到网盘回收站，即使下载尚未完成。</p>
+      </template>
 
       <section class="account-settings" aria-labelledby="account-settings-title">
         <div class="section-title">
@@ -220,11 +248,6 @@
         <button id="open-password" type="button" data-text="changePassword">修改登录密码</button>
       </section>
 
-      <div class="provider-note">
-        <span class="section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M12 4v10m-4-4 4 4 4-4M5 19h14"/></svg></span>
-        <span class="provider-name" data-text="xunleiName">迅雷</span>
-        <span class="soon-badge" data-text="comingLater">待接入</span>
-      </div>
     </div>
   </dialog>
 

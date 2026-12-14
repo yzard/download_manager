@@ -1,0 +1,212 @@
+use super::{api, changed, invalid};
+use crate::{
+    auth,
+    settings::{Settings, XunleiSettings},
+    storage,
+    worker::FailureReason,
+};
+use reqwest::{Client, RequestBuilder};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::{Mutex, watch};
+
+#[derive(Clone)]
+pub struct Xunlei {
+    settings: watch::Sender<Settings>,
+    save_lock: Arc<Mutex<()>>,
+    renewal: Arc<Mutex<()>>,
+    database: PathBuf,
+    pub(super) user_api: String,
+}
+
+#[derive(Deserialize)]
+struct Grant {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: i64,
+}
+
+pub(super) fn login_required() -> io::Error {
+    io::Error::other(FailureReason::LoginRequired)
+}
+
+impl Xunlei {
+    pub fn new(
+        settings: watch::Sender<Settings>,
+        save_lock: Arc<Mutex<()>>,
+        database: &Path,
+    ) -> Self {
+        Self {
+            settings,
+            save_lock,
+            database: database.into(),
+            renewal: Arc::default(),
+            user_api: "https://xluser-ssl.xunlei.com/v1".into(),
+        }
+    }
+
+    pub(super) fn latest(&self, revision: u64) -> io::Result<XunleiSettings> {
+        let current = self.settings.borrow();
+        if current.xunlei.auth_version != revision {
+            return Err(changed());
+        }
+        Ok(current.xunlei.clone())
+    }
+
+    // Persist first, and merge only the login fields into the user's latest settings.
+    async fn persist(&self, config: XunleiSettings) -> io::Result<()> {
+        let lock = self.save_lock.clone().lock_owned().await;
+        let mut latest = self.latest(config.auth_version)?;
+        latest.account_id = config.account_id;
+        latest.access_token = config.access_token;
+        latest.refresh_token = config.refresh_token;
+        latest.expires_at = config.expires_at;
+        let path = self.database.clone();
+        let settings = self.settings.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            storage::save_xunlei(&path, &latest)?;
+            // A token rotation must not restart either provider's current round.
+            settings.send_if_modified(|s| {
+                s.xunlei = latest;
+                false
+            });
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn renew(&self, previous: XunleiSettings, client: Client) -> io::Result<XunleiSettings> {
+        // Establish the account with the original bearer before trusting a refresh grant.
+        if previous.refresh_token.is_empty() || previous.account_id.is_none() {
+            return Err(login_required());
+        }
+        let provider = self.clone();
+        // A scan can be interrupted by the scheduler while a one-use token is rotating.
+        tokio::spawn(async move { provider.exchange(previous, client).await })
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    async fn exchange(
+        &self,
+        previous: XunleiSettings,
+        client: Client,
+    ) -> io::Result<XunleiSettings> {
+        let _guard = self.renewal.lock().await;
+        let mut config = self.latest(previous.auth_version)?;
+        if config.access_token != previous.access_token || config.expires_at != previous.expires_at
+        {
+            return Ok(config);
+        }
+        let response = client
+            .post(format!("{}/auth/token", self.user_api))
+            .json(&serde_json::json!({
+                "client_id":config.client_id,
+                "grant_type":"refresh_token",
+                "refresh_token":config.refresh_token,
+            }))
+            .send()
+            .await
+            .map_err(api::network)?;
+        if !response.status().is_success() {
+            return Err(if response.status().is_client_error() {
+                login_required()
+            } else {
+                invalid()
+            });
+        }
+        let data = api::decode(response).await.map_err(|_| login_required())?;
+        let grant: Grant = serde_json::from_value(data).map_err(|_| invalid())?;
+        if grant.expires_in <= 0 {
+            return Err(invalid());
+        }
+        config.access_token = grant.access_token;
+        if let Some(token) = grant.refresh_token.filter(|t| !t.is_empty()) {
+            config.refresh_token = token;
+        }
+        config.expires_at = Some(
+            auth::now()?
+                .checked_add(grant.expires_in)
+                .ok_or_else(invalid)?,
+        );
+        config.validate().map_err(|_| invalid())?;
+        let request = client
+            .get(format!("{}/user/me", self.user_api))
+            .bearer_auth(&config.access_token);
+        let me = api::read(request).await.map_err(api::ReadError::into_io);
+        let account = match me.and_then(|data| api::account(&data)) {
+            Ok(id) => id,
+            Err(error) => {
+                // The refresh token may already have rotated. Keep it for another
+                // attempt, without enabling an unverified bearer on the active queue.
+                if config.refresh_token != previous.refresh_token {
+                    config.access_token = previous.access_token;
+                    config.expires_at = previous.expires_at;
+                    self.persist(config).await?;
+                }
+                return Err(error);
+            }
+        };
+        if config.account_id.as_deref() != Some(account.as_str()) {
+            return Err(login_required());
+        }
+        self.persist(config.clone()).await?;
+        Ok(config)
+    }
+
+    pub(super) async fn get(
+        &self,
+        client: &Client,
+        request: RequestBuilder,
+        revision: u64,
+    ) -> io::Result<Value> {
+        let mut config = self.latest(revision)?;
+        let now = auth::now()?;
+        let due =
+            !config.refresh_token.is_empty() && config.expires_at.is_some_and(|at| at <= now + 60);
+        if due {
+            config = self.renew(config, client.clone()).await?;
+        }
+        let first = request
+            .try_clone()
+            .ok_or_else(invalid)?
+            .bearer_auth(&config.access_token);
+        match api::read(first).await {
+            Ok(data) => Ok(data),
+            Err(api::ReadError::Expired) if !due => {
+                let renewed = self.renew(config, client.clone()).await?;
+                api::read(request.bearer_auth(&renewed.access_token))
+                    .await
+                    .map_err(|e| e.into_io())
+            }
+            Err(e) => Err(e.into_io()),
+        }
+    }
+
+    pub(super) async fn account(&self, client: &Client, revision: u64) -> io::Result<String> {
+        let me = self
+            .get(
+                client,
+                client.get(format!("{}/user/me", self.user_api)),
+                revision,
+            )
+            .await?;
+        let account = api::account(&me)?;
+        let mut config = self.latest(revision)?;
+        if config.account_id.as_ref().is_some_and(|id| *id != account) {
+            return Err(login_required());
+        }
+        if config.account_id.is_none() && !config.refresh_token.is_empty() {
+            config.account_id = Some(account.clone());
+            self.persist(config).await?;
+        }
+        Ok(account)
+    }
+}

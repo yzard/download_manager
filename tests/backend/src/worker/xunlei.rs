@@ -1,0 +1,610 @@
+use super::*;
+use crate::worker::{DownloadState, DownloadTransfer, TransferEvent, TransferProgress};
+use axum::{
+    Json, Router,
+    extract::Request,
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs,
+    sync::{Arc, Mutex},
+};
+
+fn entry() -> Value {
+    json!({"id":"f","name":"a.bin","parent_id":"","kind":"drive#file","size":"3","phase":"PHASE_TYPE_COMPLETE","trashed":false})
+}
+fn page(files: Vec<Value>) -> Value {
+    json!({"files":files,"next_page_token":""})
+}
+
+fn file() -> Download {
+    Download {
+        id: queue::task_id("xunlei", "account", "f", "/a.bin", 3),
+        remote_id: "f".into(),
+        path: "/a.bin".into(),
+        source_size: 3,
+        provider: "xunlei",
+        progress: TransferProgress {
+            status: DownloadState::Active,
+            downloaded: 0,
+            total: Some(3),
+            speed: 0,
+        },
+        completion: None,
+        last_failure: None,
+        local_progress: None,
+    }
+}
+
+struct Mock {
+    session: Session,
+    _dir: tempfile::TempDir,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Mock {
+    async fn new(responses: Vec<Value>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let files = format!("http://{}/files", listener.local_addr().unwrap());
+        let mut replies = VecDeque::from(responses);
+        for reply in &mut replies {
+            if reply.get("hash").is_some() {
+                reply["web_content_link"] = json!(format!("{files}/content"))
+            }
+        }
+        let replies = Arc::new(Mutex::new(replies));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            let replies = replies.clone();
+            let log = log.clone();
+            async move {
+                log.lock()
+                    .unwrap()
+                    .push(format!("{} {}", request.method(), request.uri()));
+                if request.uri().path() == "/auth/token" {
+                    assert_eq!(request.method(), "POST");
+                    assert!(!request.headers().contains_key("authorization"));
+                    let bytes=axum::body::to_bytes(request.into_body(),8192).await.unwrap();
+                    let body:Value=serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body,json!({"grant_type":"refresh_token","client_id":"client","refresh_token":"refresh"}));
+                } else if request.uri().path()=="/user/me" {
+                    assert!(matches!(request.headers().get("authorization").and_then(|v| v.to_str().ok()),Some("Bearer new"|"Bearer original")));
+                } else if request.uri().path() == "/files/content" {
+                    return match request.headers().get("range") {
+                        Some(v) if v == "bytes=1-" => Response::builder()
+                            .status(206)
+                            .header("content-range", "bytes 1-2/3")
+                            .body("bc".into())
+                            .unwrap(),
+                        _ => "abc".into_response(),
+                    };
+                }
+                Json(replies.lock().unwrap().pop_front().unwrap_or(Value::Null)).into_response()
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (settings, _) = watch::channel(Settings {
+            baidu: Default::default(),
+            general: Default::default(),
+            xunlei: Default::default(),
+        });
+        let session = Session {
+            provider: Xunlei::new(settings, Arc::default(), &dir.path().join("mock.sqlite3")),
+            root: dir.path().canonicalize().unwrap(),
+            account: "account".into(),
+            files,
+            api: reqwest::Client::new(),
+            content: reqwest::Client::new(),
+            config: XunleiSettings {
+                monitor_directory: "/".into(),
+                check_interval_seconds: 30,
+                delete_after_download: true,
+                delete_on_remove: true,
+                ..Default::default()
+            },
+        };
+        Self {
+            session,
+            _dir: dir,
+            requests,
+        }
+    }
+
+    fn settings(&self) -> watch::Receiver<Settings> {
+        let mut settings = Settings {
+            baidu: Default::default(),
+            general: Default::default(),
+            xunlei: self.session.config.clone(),
+        };
+        settings.general.download_directory = self.session.root.to_str().unwrap().into();
+        watch::channel(settings).1
+    }
+
+    fn patches(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("PATCH /files/f/trash?"))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn scans_nested_pages_with_exact_sizes_and_zero_bytes() {
+    let mut folder = entry();
+    folder["kind"] = json!("drive#folder");
+    folder["name"] = json!("目录");
+    folder["id"] = json!("dir");
+    let mut zero = entry();
+    zero["size"] = json!(0);
+    let mut nested = entry();
+    nested["parent_id"] = json!("dir");
+    nested["size"] = json!("4294967297");
+    nested["id"] = json!("nested");
+    let mock = Mock::new(vec![
+        json!({"files":[folder],"next_page_token":"next"}),
+        page(vec![zero]),
+        page(vec![nested]),
+    ])
+    .await;
+    let files = mock.session.list().await.unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].size, 0);
+    assert_eq!(files[1].size, 4294967297);
+    assert_eq!(files[1].path, "/目录/a.bin");
+    let requests = mock.requests.lock().unwrap();
+    assert!(requests[1].contains("page_token=next"));
+    assert!(requests[2].contains("parent_id=dir"));
+}
+
+#[tokio::test]
+async fn rejects_incomplete_scans_and_unsafe_paths() {
+    let looping = json!({"files":[],"next_page_token":"loop"});
+    for replies in [
+        vec![looping.clone(), looping],
+        vec![json!({"files":[]})],
+        vec![page(vec![entry(), entry()])],
+        vec![json!({"error":"expired","files":[],"next_page_token":""})],
+        vec![page(vec![json!({"size":"bad"})])],
+    ] {
+        assert!(Mock::new(replies).await.session.list().await.is_err());
+    }
+    let mut mock = Mock::new(vec![]).await;
+    mock.session.config.monitor_directory = "/test".into();
+    for path in [
+        "/test",
+        "/test2/a",
+        "/test//a",
+        "/test/../a",
+        "/test/a\\b",
+        "/test/.xunlei-part-other",
+    ] {
+        assert!(!mock.session.contains(path));
+    }
+    assert_eq!(
+        mock.session.destination("/test/sub/[a]").unwrap(),
+        mock.session.root.join("test/sub/[a]")
+    );
+}
+
+fn metadata(hash: &str) -> Value {
+    let mut data = entry();
+    data["hash"] = json!(hash);
+    data
+}
+const GCID: &str = "0d3ced9bec10a777aec23ccc353a8c08a633045e";
+
+#[tokio::test]
+async fn resumes_only_own_checkpoint_and_verifies_before_recycling() {
+    let list = page(vec![entry()]);
+    let mock = Mock::new(vec![
+        list.clone(),
+        list.clone(),
+        metadata(GCID),
+        list,
+        metadata(GCID),
+        json!({}),
+        page(vec![]),
+    ])
+    .await;
+    let mut session = mock.session;
+    let task = file();
+    let part = session.root.join(format!(".xunlei-part-{}", task.id));
+    fs::write(&part, "a").unwrap();
+    let files = session.list().await.unwrap();
+    session.account = "other".into();
+    let files = session.read_local_progress(files).await.unwrap();
+    assert!(files[0].local_progress.is_none());
+    session.account = "account".into();
+    let files = session.read_local_progress(files).await.unwrap();
+    assert_eq!(files[0].local_progress.unwrap().bytes, 1);
+    let mock = Mock { session, ..mock };
+    let mut t = mock.session.start(&task).await.unwrap();
+    assert!(matches!(t.next().await.unwrap(),TransferEvent::Progress(p) if p.downloaded==3));
+    assert!(
+        matches!(t.next().await.unwrap(),TransferEvent::Finished(p,None) if p.status==DownloadState::Complete)
+    );
+    assert_eq!(fs::read(mock.session.root.join("a.bin")).unwrap(), b"abc");
+    fs::write(&part, "a").unwrap();
+    assert!(
+        mock.session
+            .after_complete(&t, &mock.settings())
+            .await
+            .is_err()
+    );
+    fs::remove_file(&part).unwrap();
+    assert!(
+        mock.session
+            .after_complete(&t, &mock.settings())
+            .await
+            .unwrap()
+    );
+    assert_eq!(mock.patches(), 1);
+}
+
+#[tokio::test]
+async fn rejects_wrong_range_checksum_and_incomplete_existing_file() {
+    for (name, data) in [("a.bin", "a"), ("part", "ab"), ("part", "")] {
+        let mock = Mock::new(vec![
+            page(vec![entry()]),
+            metadata("0000000000000000000000000000000000000000"),
+        ])
+        .await;
+        let task = file();
+        let path = if name == "part" {
+            format!(".xunlei-part-{}", task.id)
+        } else {
+            name.into()
+        };
+        fs::write(mock.session.root.join(path), data).unwrap();
+        let transfer = mock.session.start(&task).await;
+        if data.is_empty() {
+            let mut t = transfer.unwrap();
+            assert!(matches!(
+                t.next().await.unwrap(),
+                TransferEvent::Progress(_)
+            ));
+            assert!(matches!(
+                t.next().await.unwrap(),
+                TransferEvent::Finished(_, Some(FailureReason::ChecksumMismatch))
+            ));
+            assert!(!mock.session.root.join("a.bin").exists());
+        } else {
+            assert!(transfer.is_err())
+        }
+        assert_eq!(mock.patches(), 0);
+    }
+}
+
+#[tokio::test]
+async fn refuses_stale_manual_removal_and_uncertain_trash() {
+    let list = page(vec![entry()]);
+    let mut replaced = entry();
+    replaced["id"] = json!("other");
+    let mock = Mock::new(vec![
+        page(vec![replaced]),
+        list.clone(),
+        entry(),
+        json!({}),
+        list,
+        entry(),
+        page(vec![]),
+    ])
+    .await;
+    let settings = mock.settings();
+    let mut stale = settings.borrow().clone();
+    stale.xunlei.access_token = "new".into();
+    assert!(
+        mock.session
+            .recycle(&file(), &watch::channel(stale).1)
+            .await
+            .is_err()
+    );
+    assert!(mock.session.recycle(&file(), &settings).await.is_err());
+    assert_eq!(mock.patches(), 0);
+    assert!(mock.session.recycle(&file(), &settings).await.is_err());
+    assert_eq!(mock.patches(), 1);
+    mock.session.recycle(&file(), &settings).await.unwrap();
+    assert_eq!(mock.patches(), 1);
+}
+
+#[tokio::test]
+async fn stopped_transfer_reuses_checkpoint_and_existing_file_is_never_recycled() {
+    let mock = Mock::new(vec![
+        page(vec![entry()]),
+        metadata(GCID),
+        page(vec![entry()]),
+        metadata(GCID),
+        page(vec![entry()]),
+        metadata(GCID),
+    ])
+    .await;
+    let task = file();
+    let mut first = mock.session.start(&task).await.unwrap();
+    assert!(matches!(
+        first.next().await.unwrap(),
+        TransferEvent::Progress(_)
+    ));
+    first.stop().await.unwrap();
+    drop(first);
+    assert!(!mock.session.root.join("a.bin").exists());
+    let mut second = mock.session.start(&task).await.unwrap();
+    assert!(
+        matches!(second.next().await.unwrap(),TransferEvent::Finished(p,None) if p.status==DownloadState::Complete)
+    );
+    let mut existing = mock.session.start(&task).await.unwrap();
+    assert!(
+        matches!(existing.next().await.unwrap(),TransferEvent::Finished(p,None) if p.status==DownloadState::Existing)
+    );
+    assert!(
+        mock.session
+            .after_complete(&existing, &mock.settings())
+            .await
+            .is_err()
+    );
+    fs::write(mock.session.root.join("a.bin"), "xyz").unwrap();
+    assert!(
+        mock.session
+            .after_complete(&second, &mock.settings())
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.patches(), 0);
+}
+
+#[tokio::test]
+async fn zero_byte_file_without_checksum_stays_in_cloud() {
+    let mut zero = entry();
+    zero["size"] = json!("0");
+    let mock = Mock::new(vec![page(vec![zero.clone()]), zero]).await;
+    let mut task = file();
+    task.source_size = 0;
+    task.id = queue::task_id("xunlei", "account", "f", "/a.bin", 0);
+    let mut t = mock.session.start(&task).await.unwrap();
+    assert!(
+        matches!(t.next().await.unwrap(),TransferEvent::Finished(p,None) if p.status==DownloadState::Complete)
+    );
+    assert_eq!(
+        fs::metadata(mock.session.root.join("a.bin")).unwrap().len(),
+        0
+    );
+    assert!(
+        mock.session
+            .after_complete(&t, &mock.settings())
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.patches(), 0);
+}
+
+fn credentials() -> XunleiSettings {
+    XunleiSettings {
+        access_token: "original".into(),
+        refresh_token: "refresh".into(),
+        device_id: "device".into(),
+        client_id: "client".into(),
+        captcha_token: "captcha".into(),
+        account_id: Some("account".into()),
+        monitor_directory: "/".into(),
+        check_interval_seconds: 300,
+        ..Default::default()
+    }
+}
+
+fn login_provider(mock: &Mock, config: XunleiSettings) -> Xunlei {
+    let mut settings = mock.settings().borrow().clone();
+    settings.xunlei = config;
+    let (sender, _) = watch::channel(settings);
+    let mut provider = Xunlei::new(
+        sender,
+        Arc::default(),
+        &mock._dir.path().join("login.sqlite3"),
+    );
+    provider.user_api = mock.session.files.trim_end_matches("/files").to_owned();
+    provider
+}
+
+fn grant() -> Value {
+    json!({"access_token":"new","refresh_token":"rotated","expires_in":3600})
+}
+
+#[tokio::test]
+async fn expired_read_rotates_once_and_survives_restart() {
+    let mock = Mock::new(vec![
+        json!({"error_code":4122}),
+        grant(),
+        json!({"id":"account"}),
+        page(vec![entry()]),
+    ])
+    .await;
+    let provider = login_provider(&mock, credentials());
+    let client = &mock.session.api;
+    let result = provider
+        .get(client, client.get(&mock.session.files), 0)
+        .await
+        .unwrap();
+    assert_eq!(result["files"][0]["id"], "f");
+    let saved = crate::storage::load_xunlei(&mock._dir.path().join("login.sqlite3")).unwrap();
+    assert_eq!(saved.access_token, "new");
+    assert_eq!(saved.refresh_token, "rotated");
+    assert!(saved.expires_at.unwrap() > crate::auth::now().unwrap() + 3500);
+    assert!(provider.latest(0).unwrap() == saved);
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(
+        requests.as_slice(),
+        [
+            "GET /files",
+            "POST /auth/token",
+            "GET /user/me",
+            "GET /files"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_expiring_reads_share_one_refresh() {
+    let mock = Mock::new(vec![
+        grant(),
+        json!({"id":"account"}),
+        page(vec![]),
+        page(vec![]),
+    ])
+    .await;
+    let mut config = credentials();
+    config.expires_at = Some(crate::auth::now().unwrap() + 5);
+    let provider = login_provider(&mock, config);
+    let client = &mock.session.api;
+    let read = || provider.get(client, client.get(&mock.session.files), 0);
+    let (first, second) = tokio::join!(read(), read());
+    assert!(first.is_ok() && second.is_ok());
+    assert_eq!(
+        mock.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn refresh_stops_on_challenge_wrong_account_or_second_expiry() {
+    for (responses, count) in [
+        (vec![json!({"error_code":9,"error":"captcha_invalid"})], 1),
+        (
+            vec![
+                json!({"error_code":4121}),
+                grant(),
+                json!({"id":"different"}),
+            ],
+            3,
+        ),
+        (
+            vec![
+                json!({"error_code":10}),
+                grant(),
+                json!({"id":"account"}),
+                json!({"error_code":16}),
+            ],
+            4,
+        ),
+    ] {
+        let mock = Mock::new(responses).await;
+        let provider = login_provider(&mock, credentials());
+        let client = &mock.session.api;
+        let error = provider
+            .get(client, client.get(&mock.session.files), 0)
+            .await
+            .unwrap_err();
+        assert_eq!(FailureReason::from(&error), FailureReason::LoginRequired);
+        assert_eq!(mock.requests.lock().unwrap().len(), count);
+        if count < 4 {
+            assert!(provider.latest(0).unwrap() == credentials())
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_refresh_when_disabled_or_revision_is_stale() {
+    let mock = Mock::new(vec![json!({"error_code":4122})]).await;
+    let mut config = credentials();
+    config.refresh_token.clear();
+    let provider = login_provider(&mock, config);
+    let client = &mock.session.api;
+    for revision in [1, 0] {
+        assert!(
+            provider
+                .get(client, client.get(&mock.session.files), revision)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn settings_preserve_or_clear_refresh_without_exposing_secrets() {
+    let old = credentials();
+    let payload = json!({"access_token":"","captcha_token":"","client_id":"","device_id":"","monitor_directory":"/folder","check_interval_seconds":300,"delete_on_remove":false,"delete_after_download":false,"refresh_token":"","clear_refresh":false});
+    let input: crate::XunleiInput = serde_json::from_value(payload).unwrap();
+    let mut config = input.settings;
+    config.merge(&old, input.clear_refresh);
+    assert_eq!(config.refresh_token, "refresh");
+    assert_eq!(config.auth_version, 0);
+    let view = serde_json::to_value(crate::xunlei_view(&config)).unwrap();
+    assert_eq!(view["auto_refresh"], true);
+    for field in [
+        "access_token",
+        "refresh_token",
+        "captcha_token",
+        "client_id",
+        "device_id",
+        "account_id",
+    ] {
+        assert!(view.get(field).is_none())
+    }
+    let mut edit = XunleiSettings::default();
+    edit.merge(&old, true);
+    assert!(edit.refresh_token.is_empty());
+    assert_eq!(edit.auth_version, 1);
+    let mut switched = XunleiSettings {
+        access_token: "Bearer other".into(),
+        ..Default::default()
+    };
+    switched.merge(&old, false);
+    assert_eq!(switched.access_token, "other");
+    assert!(switched.refresh_token.is_empty() && switched.account_id.is_none());
+    assert_eq!(switched.auth_version, 1);
+}
+
+#[tokio::test]
+async fn first_binding_requires_valid_access_then_pins_account() {
+    let mock = Mock::new(vec![
+        json!({"error_code":4122}),
+        json!({"id":"account"}),
+        json!({"error_code":4122}),
+        grant(),
+        json!({"id":"different"}),
+    ])
+    .await;
+    let mut config = credentials();
+    config.account_id = None;
+    let provider = login_provider(&mock, config);
+    let client = &mock.session.api;
+    assert!(provider.account(client, 0).await.is_err());
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    assert_eq!(provider.account(client, 0).await.unwrap(), "account");
+    let persisted = crate::storage::load_xunlei(&mock._dir.path().join("login.sqlite3")).unwrap();
+    assert_eq!(persisted.account_id.as_deref(), Some("account"));
+    let restarted = login_provider(&mock, persisted);
+    assert!(restarted.account(client, 0).await.is_err());
+    assert_eq!(restarted.latest(0).unwrap().access_token, "original");
+}
+
+#[tokio::test]
+async fn challenge_after_rotation_keeps_only_the_new_refresh_token() {
+    let mock = Mock::new(vec![
+        json!({"error_code":10}),
+        grant(),
+        json!({"error_code":9}),
+    ])
+    .await;
+    let provider = login_provider(&mock, credentials());
+    let client = &mock.session.api;
+    assert!(
+        provider
+            .get(client, client.get(&mock.session.files), 0)
+            .await
+            .is_err()
+    );
+    let saved = crate::storage::load_xunlei(&mock._dir.path().join("login.sqlite3")).unwrap();
+    assert_eq!(saved.access_token, "original");
+    assert_eq!(saved.refresh_token, "rotated");
+    assert_eq!(saved.account_id.as_deref(), Some("account"));
+}

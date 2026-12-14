@@ -17,7 +17,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use settings::{
     BaiduSettings, DEFAULT_CHECK_INTERVAL_SECONDS, GeneralSettings, Language, Settings,
-    normalize_base_url,
+    XunleiSettings, normalize_base_url,
 };
 use std::{
     collections::BTreeMap,
@@ -35,6 +35,7 @@ use tokio::{
 use web_access::RequestSecurity;
 use worker::{
     Download, DownloadProvider, QueueAction, QueueError, QueueRequest, WorkerHandle, baidu::Baidu,
+    xunlei::Xunlei,
 };
 
 const DATABASE: &str = "/data/download_manager.sqlite3";
@@ -49,7 +50,7 @@ struct AppState {
 }
 
 #[derive(Serialize)]
-struct BaiduView {
+struct ProviderView {
     provider: &'static str,
     has_tokens: bool,
     setup_required: bool,
@@ -59,7 +60,7 @@ struct BaiduView {
     delete_on_remove: bool,
 }
 
-impl From<&BaiduSettings> for BaiduView {
+impl From<&BaiduSettings> for ProviderView {
     fn from(settings: &BaiduSettings) -> Self {
         Self {
             provider: Baidu::ID,
@@ -76,14 +77,14 @@ impl From<&BaiduSettings> for BaiduView {
 #[derive(Serialize)]
 struct Status {
     #[serde(flatten)]
-    settings: BaiduView,
+    settings: ProviderView,
     phase: &'static str,
     next_check_at: Option<u64>,
     files: Vec<Download>,
 }
 
 async fn status(State(state): State<AppState>, _session: Session, _body: Bytes) -> Json<Status> {
-    let settings = BaiduView::from(&state.settings.borrow().baidu);
+    let settings = ProviderView::from(&state.settings.borrow().baidu);
     let snapshot = state.downloads[Baidu::ID].status.read().await;
     Json(Status {
         phase: if settings.setup_required {
@@ -101,8 +102,8 @@ async fn baidu_settings(
     State(state): State<AppState>,
     _session: Session,
     _body: Bytes,
-) -> Json<BaiduView> {
-    Json(BaiduView::from(&state.settings.borrow().baidu))
+) -> Json<ProviderView> {
+    Json(ProviderView::from(&state.settings.borrow().baidu))
 }
 
 #[derive(Deserialize)]
@@ -617,6 +618,77 @@ async fn update_download(
     }
 }
 
+#[derive(Serialize)]
+struct XunleiView {
+    #[serde(flatten)]
+    provider: ProviderView,
+    auto_refresh: bool,
+    expires_at: Option<i64>,
+}
+
+async fn xunlei_settings(
+    State(state): State<AppState>,
+    _session: Session,
+    _body: Bytes,
+) -> Json<XunleiView> {
+    let settings = state.settings.borrow();
+    let config = &settings.xunlei;
+    Json(xunlei_view(config))
+}
+
+fn xunlei_view(config: &XunleiSettings) -> XunleiView {
+    XunleiView {
+        auto_refresh: !config.refresh_token.is_empty(),
+        expires_at: config.expires_at,
+        provider: ProviderView {
+            provider: Xunlei::ID,
+            has_tokens: !config.access_token.is_empty(),
+            setup_required: config.validate().is_err(),
+            monitor_directory: config.monitor_directory.clone(),
+            check_interval_seconds: config.check_interval_seconds,
+            delete_after_download: config.delete_after_download,
+            delete_on_remove: config.delete_on_remove,
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct XunleiInput {
+    #[serde(default)]
+    clear_refresh: bool,
+    #[serde(flatten)]
+    settings: XunleiSettings,
+}
+
+async fn save_xunlei_settings(
+    State(state): State<AppState>,
+    session: Session,
+    Json(input): Json<XunleiInput>,
+) -> Result<Json<XunleiView>, AppError> {
+    let guard = state.save_lock.clone().lock_owned().await;
+    session.require_active().await?;
+    let XunleiInput {
+        mut settings,
+        clear_refresh,
+    } = input;
+    settings.merge(&state.settings.borrow().xunlei, clear_refresh);
+    settings
+        .validate()
+        .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
+    let view = xunlei_view(&settings);
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        storage::save_xunlei(Path::new(DATABASE), &settings).map_err(save_error)?;
+        state
+            .settings
+            .send_modify(|current| current.xunlei = settings);
+        Ok::<_, AppError>(())
+    })
+    .await
+    .map_err(save_error)??;
+    Ok(Json(view))
+}
+
 async fn save_baidu_settings(
     State(state): State<AppState>,
     session: Session,
@@ -743,6 +815,8 @@ fn app(state: AppState, web_access: web_access::AllowedHosts) -> Router {
             }),
         )
         .route("/api/v1/baidu/status", post(status))
+        .route("/api/v1/xunlei/settings", post(xunlei_settings))
+        .route("/api/v1/xunlei/save-settings", post(save_xunlei_settings))
         .route("/api/v1/baidu/settings", post(baidu_settings))
         .route("/api/v1/downloads/status", post(download_status))
         .route("/api/v1/downloads/update-download", post(update_download))
@@ -793,6 +867,7 @@ async fn main() -> io::Result<()> {
     }
     let initial = Settings {
         general: storage::load_general(Path::new(DATABASE))?,
+        xunlei: storage::load_xunlei(Path::new(DATABASE))?,
         baidu: storage::load_baidu(Path::new(DATABASE))?,
     };
     let account_access = accounts::load_account_access(Path::new(DATABASE), reset_requested()?)?;
@@ -821,13 +896,16 @@ async fn main() -> io::Result<()> {
         TcpListener::bind(env::var("WEB_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned()))
             .await?;
     let (settings, updates) = watch::channel(initial);
-    let (baidu, worker) = worker::spawn(Baidu, updates);
+    let (baidu, worker) = worker::spawn(Baidu, updates.clone());
+    let save_lock = Arc::new(Mutex::new(()));
+    let xunlei_provider = Xunlei::new(settings.clone(), save_lock.clone(), Path::new(DATABASE));
+    let (xunlei, xl_worker) = worker::spawn(xunlei_provider, updates);
     let state = AppState {
         settings,
         base_url_from_env,
         account_access: Arc::new(RwLock::new(account_access)),
-        save_lock: Arc::default(),
-        downloads: Arc::new(BTreeMap::from([(Baidu::ID, baidu)])),
+        save_lock,
+        downloads: Arc::new(BTreeMap::from([(Baidu::ID, baidu), (Xunlei::ID, xunlei)])),
     };
     let mut terminate = signal(SignalKind::terminate())?;
     eprintln!(
@@ -840,7 +918,9 @@ async fn main() -> io::Result<()> {
             tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
         })
         .await;
+    xl_worker.abort();
     worker.abort();
+    let _ = xl_worker.await;
     let _ = worker.await;
     result
 }

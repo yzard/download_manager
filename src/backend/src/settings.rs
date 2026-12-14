@@ -113,28 +113,33 @@ impl GeneralSettings {
     }
 
     pub fn prepare_destination(&self) -> io::Result<()> {
-        let mut path = Path::new("/downloads").to_path_buf();
-        let relative = Path::new(&self.download_directory)
-            .strip_prefix(&path)
-            .map_err(io::Error::other)?;
-        for component in relative.components() {
-            let std::path::Component::Normal(name) = component else {
-                return Err(io::Error::other("Invalid download directory"));
-            };
-            path.push(name);
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => {
-                    return Err(io::Error::other(
-                        "Download directory is not a real directory",
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+        prepare_under(Path::new("/downloads"), Path::new(&self.download_directory))
     }
+}
+
+pub fn prepare_under(root: &Path, destination: &Path) -> io::Result<()> {
+    if !root.is_absolute() || root.canonicalize()? != root {
+        return Err(io::Error::other("Invalid download root"));
+    }
+    let mut path = root.to_path_buf();
+    let relative = destination.strip_prefix(&path).map_err(io::Error::other)?;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(io::Error::other("Invalid download directory"));
+        };
+        path.push(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "Download directory is not a real directory",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 pub fn normalize_base_url(value: &str) -> Result<&str, &'static str> {
@@ -161,6 +166,7 @@ pub fn normalize_base_url(value: &str) -> Result<&str, &'static str> {
 pub struct Settings {
     pub general: GeneralSettings,
     pub baidu: BaiduSettings,
+    pub xunlei: XunleiSettings,
 }
 
 pub fn save_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -172,4 +178,105 @@ pub fn save_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct XunleiSettings {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub auth_version: u64,
+    pub captcha_token: String,
+    pub device_id: String,
+    pub client_id: String,
+    pub monitor_directory: String,
+    pub check_interval_seconds: u32,
+    pub delete_after_download: bool,
+    pub delete_on_remove: bool,
+}
+
+impl XunleiSettings {
+    // Only the service can set account binding, expiry and credential revision.
+    pub fn merge(&mut self, old: &Self, clear_refresh: bool) {
+        for (value, saved) in [
+            (&mut self.access_token, &old.access_token),
+            (&mut self.captcha_token, &old.captcha_token),
+            (&mut self.client_id, &old.client_id),
+            (&mut self.device_id, &old.device_id),
+        ] {
+            *value = if value.trim().is_empty() {
+                saved.clone()
+            } else {
+                value.trim().to_owned()
+            };
+        }
+        self.access_token = self
+            .access_token
+            .strip_prefix("Bearer ")
+            .unwrap_or(&self.access_token)
+            .to_owned();
+        self.monitor_directory = self.monitor_directory.trim().to_owned();
+        let new_identity = self.access_token != old.access_token
+            || self.device_id != old.device_id
+            || self.client_id != old.client_id;
+        self.refresh_token = self.refresh_token.trim().to_owned();
+        if clear_refresh {
+            self.refresh_token.clear();
+        } else if self.refresh_token.is_empty() && !new_identity {
+            self.refresh_token = old.refresh_token.clone();
+        }
+        self.account_id = if new_identity {
+            None
+        } else {
+            old.account_id.clone()
+        };
+        self.expires_at = if new_identity { None } else { old.expires_at };
+        let changed = new_identity
+            || self.refresh_token != old.refresh_token
+            || self.captcha_token != old.captcha_token;
+        self.auth_version = old.auth_version.wrapping_add(u64::from(changed));
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [
+            &self.access_token,
+            &self.refresh_token,
+            &self.captcha_token,
+            &self.device_id,
+            &self.client_id,
+        ]
+        .iter()
+        .any(|value| value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()))
+            || self.access_token.is_empty()
+            || self.captcha_token.is_empty()
+            || self.device_id.is_empty()
+            || self.client_id.is_empty()
+        {
+            return Err("invalidXunleiTokens");
+        }
+        if self.check_interval_seconds == 0 {
+            return Err("invalidCheckInterval");
+        }
+        let path = &self.monitor_directory;
+        if path.len() > 4096
+            || !path.starts_with('/')
+            || (path != "/" && !path[1..].split('/').all(Self::valid_name))
+        {
+            return Err("invalidMonitorDirectory");
+        }
+        Ok(())
+    }
+
+    pub fn valid_name(name: &str) -> bool {
+        !matches!(name, "" | "." | "..")
+            && !name.contains(['/', '\\'])
+            && !name.chars().any(char::is_control)
+            && !name.starts_with(".xunlei-part-")
+    }
 }

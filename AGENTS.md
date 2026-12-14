@@ -48,3 +48,7 @@ Use the authenticated `POST /api/v1/downloads/status` and `POST /api/v1/download
 Keep provider configuration endpoints separate. Keep the shared table, column resizing, action buttons, and translations reusable. Place the action column directly after status. Show a size and 0% progress for queued rows with no bytes saved. Read local checkpoints through the adapter when available. Label local file sizes that lack verification. Show pause or resume where applicable and use a cross for removal. Show cloud recycling errors without hiding the paused task.
 
 Put tests in the mirrored `tests/backend/src/` tree. Cover listing formats, nested paths, sizes before transfer, account isolation, and stale identities. Test queued and active pause, resume, restart persistence, both removal policies, cloud disappearance during a transfer, and a failed scan that preserves the queue. Test incomplete local files, checksum mismatches, and ambiguous recycle results.
+
+## NAS deployment
+
+For NAS deployments, publish the versioned public GHCR image through the repository release workflow first. Verify publication, then pull the exact version on the NAS and recreate only the Download Manager service. Keep the previous image and a database backup for rollback.

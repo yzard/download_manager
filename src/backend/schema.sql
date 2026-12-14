@@ -79,3 +79,8 @@ CREATE TABLE IF NOT EXISTS login_throttle (
     last_failure INTEGER NOT NULL,
     retry_after INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS xunlei_settings (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    configuration TEXT NOT NULL
+);
