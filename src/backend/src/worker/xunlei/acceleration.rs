@@ -125,12 +125,81 @@ async fn open(
     Ok(response)
 }
 
-const BLOCK: u64 = 2 * 1024 * 1024;
-const LANES: usize = 4;
+const BLOCK: u64 = 8 * 1024 * 1024;
+const PROGRESS: usize = 1024 * 1024;
+const SLOW: std::time::Duration = std::time::Duration::from_secs(8);
 
-// Only the transfer writes to disk. Read ahead at most four blocks and hand
+// Keep partial bytes private until the entire range is verified. A retry
+// requests only the missing suffix, leaving sibling requests untouched.
+async fn read_range(
+    client: &Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+    slow: std::time::Duration,
+) -> io::Result<(u64, Vec<u8>)> {
+    use tokio::time::{Instant, timeout_at};
+    let length = (end - start) as usize;
+    let mut bytes = Vec::with_capacity(length);
+    for attempt in 0..=2 {
+        let mut mark = bytes.len();
+        let mut deadline = Instant::now() + slow;
+        let read = async {
+            let mut response = timeout_at(
+                deadline,
+                open(client, url, start + mark as u64, end, total, true),
+            )
+            .await
+            .map_err(|_| io::Error::other(FailureReason::Timeout))??;
+            while bytes.len() < length {
+                let chunk = timeout_at(deadline, response.chunk())
+                    .await
+                    .map_err(|_| io::Error::other(FailureReason::Timeout))?
+                    .map_err(network)?
+                    .ok_or_else(|| io::Error::other(FailureReason::Network))?;
+                if chunk.len() > length - bytes.len() {
+                    return Err(invalid());
+                }
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() - mark >= PROGRESS {
+                    mark = bytes.len();
+                    deadline = Instant::now() + slow;
+                }
+            }
+            if timeout_at(deadline, response.chunk())
+                .await
+                .map_err(|_| invalid())?
+                .map_err(network)?
+                .is_some()
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        }
+        .await;
+        match read {
+            Ok(()) => return Ok((start, bytes)),
+            Err(err)
+                if attempt < 2
+                    && bytes.len() < length
+                    && matches!(
+                        FailureReason::from(&err),
+                        FailureReason::Timeout | FailureReason::Network
+                    ) =>
+            {
+                eprintln!("xunlei: range retry: {}", FailureReason::from(&err));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+// Only the transfer writes to disk. Read ahead one block per worker and hand
 // them back in order so the existing file length stays a valid resume offset.
 struct Ranges {
+    lanes: usize,
     client: Client,
     url: String,
     total: u64,
@@ -140,12 +209,13 @@ struct Ranges {
 }
 
 impl Ranges {
-    fn new(client: &Client, url: &str, offset: u64, total: u64) -> Option<Self> {
-        if total - offset < BLOCK * LANES as u64 {
+    fn new(client: &Client, url: &str, offset: u64, total: u64, workers: u8) -> Option<Self> {
+        if total - offset <= BLOCK || workers < 2 {
             return None;
         }
         Some(Self {
             client: client.clone(),
+            lanes: usize::from(workers),
             url: url.into(),
             total,
             scheduled: offset,
@@ -155,28 +225,15 @@ impl Ranges {
     }
 
     async fn next(&mut self, offset: u64) -> io::Result<Vec<u8>> {
-        while self.jobs.len() + self.ready.len() < LANES && self.scheduled < self.total {
+        while self.jobs.len() + self.ready.len() < self.lanes && self.scheduled < self.total {
             let start = self.scheduled;
             let total = self.total;
             let end = start.saturating_add(BLOCK).min(total);
             self.scheduled = end;
             let client = self.client.clone();
             let url = self.url.clone();
-            self.jobs.spawn(async move {
-                let mut response = open(&client, &url, start, end, total, true).await?;
-                let length = (end - start) as usize;
-                let mut bytes = Vec::with_capacity(length);
-                while let Some(chunk) = response.chunk().await.map_err(network)? {
-                    if chunk.len() > length - bytes.len() {
-                        return Err(invalid());
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                if bytes.len() != length {
-                    return Err(invalid());
-                }
-                Ok((start, bytes))
-            });
+            self.jobs
+                .spawn(async move { read_range(&client, &url, start, end, total, SLOW).await });
         }
         loop {
             if let Some(bytes) = self.ready.remove(&offset) {
@@ -231,6 +288,7 @@ impl Source {
         membership: watch::Sender<Membership>,
         offset: u64,
         total: u64,
+        workers: u8,
     ) -> io::Result<Self> {
         let verified = metadata
             .hash
@@ -246,7 +304,7 @@ impl Source {
             .or(metadata.link.as_ref())
             .ok_or_else(invalid)?;
         let ranges = if accelerate {
-            Ranges::new(client, url, offset, total)
+            Ranges::new(client, url, offset, total, workers)
         } else {
             None
         };
@@ -263,7 +321,7 @@ impl Source {
             source.connect(offset, total).await?;
         } else {
             source.set_mode(Some("parallel"));
-            eprintln!("xunlei: parallel transfer started");
+            eprintln!("xunlei: parallel transfer started workers={workers}");
         }
         Ok(source)
     }

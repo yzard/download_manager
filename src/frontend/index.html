@@ -207,14 +207,20 @@
         <fieldset class="settings-section">
           <legend><span data-text="xunlei">迅雷云盘</span></legend>
           <p class="help" id="xunlei-membership" role="status"></p>
-          <p class="help" data-text="xunleiHelp">登录迅雷云盘网页版，在浏览器的「网络」面板找到 drive/v1/files 请求，填写下面四个请求头。</p>
+          <p class="help" data-text="xunleiHelp">登录迅雷云盘网页版，在浏览器的「网络」面板找到 drive/v1/files 请求，填写下面三个请求头。验证码令牌由服务自动申请。</p>
           <p class="help" id="xunlei-description"></p>
           <div class="field-grid">
             <label class="field">Authorization <input class="mono" name="access_token" type="password" maxlength="4096"></label>
-            <label class="field">X-Captcha-Token <input class="mono" name="captcha_token" type="password" maxlength="4096"></label>
             <label class="field">X-Device-Id <input class="mono" name="device_id" type="password" maxlength="4096"></label>
             <label class="field">X-Client-Id <input class="mono" name="client_id" type="password" maxlength="4096"></label>
           </div>
+          <details>
+            <summary data-text="xunleiManualCaptcha">手动验证（仅自动申请失败时填写）</summary>
+            <label class="field">X-Captcha-Token <input class="mono" name="captcha_token" type="password" maxlength="4096"></label>
+          </details>
+          <label class="field"><span data-text="xunleiWorkers">会员下载线程数（1–16，默认 8，下次传输生效）</span>
+            <input name="workers" type="number" min="1" max="16" step="1" required value="8">
+          </label>
           <h3 class="subsection-title" data-text="xunleiRenew">自动续期（可选）</h3>
           <p class="help" id="xunlei-renew-status" role="status"></p>
           <label class="field">Refresh Token <input class="mono" name="refresh_token" type="password" maxlength="4096" aria-describedby="xunlei-renew-help"></label>

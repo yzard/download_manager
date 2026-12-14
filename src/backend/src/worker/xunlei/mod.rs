@@ -140,6 +140,7 @@ impl DownloadSession for Session {
             path,
             metadata,
             self.provider.membership.clone(),
+            self.provider.latest(self.config.auth_version)?.workers(),
         )
         .await
     }

@@ -298,12 +298,13 @@ function openSettings() {
   updateBaseUrlField();
   for (const [provider, form] of Object.entries(providers)) {
     const config = current[provider];
+    if (provider === "xunlei") form.elements.workers.value = config.workers;
     form.elements.monitor_directory.value = config.monitor_directory;
     form.elements.check_interval_seconds.value = config.check_interval_seconds;
     form.elements.delete_after_download.checked = config.delete_after_download;
     form.elements.delete_on_remove.checked = config.delete_on_remove;
-    for (const field of form.querySelectorAll('input[type="password"]')) field.required = !config.has_tokens && field.name !== "refresh_token";
-    showMessage(form.querySelector(".help[id]"), config.has_tokens ? "keepTokens" : provider === "baidu" ? "enterTokens" : "");
+    for (const field of form.querySelectorAll('input[type="password"]')) field.required = !config.has_tokens && !["refresh_token", "captcha_token"].includes(field.name);
+    showMessage(form.querySelector("#settings-description, #xunlei-description"), config.has_tokens ? "keepTokens" : provider === "baidu" ? "enterTokens" : "");
   }
   renderXunleiLogin();
   dialog.showModal();
@@ -329,7 +330,10 @@ for (const [provider, form] of Object.entries(providers)) {
       delete_after_download: form.elements.delete_after_download.checked,
       delete_on_remove: form.elements.delete_on_remove.checked,
     };
-    if (provider === "xunlei") payload.clear_refresh = form.elements.clear_refresh.checked;
+    if (provider === "xunlei") {
+      payload.clear_refresh = form.elements.clear_refresh.checked;
+      payload.workers = Number(payload.workers);
+    }
     const response = await submitJson(`/api/v1/${provider}/save-settings`, {...payload, ...options});
     if (provider === "xunlei") {
       current.xunlei = await response.json();
@@ -343,7 +347,7 @@ for (const [provider, form] of Object.entries(providers)) {
       token.value = "";
       token.required = false;
     }
-    showMessage(form.querySelector(".help[id]"), "keepTokens");
+    showMessage(form.querySelector("#settings-description, #xunlei-description"), "keepTokens");
     renderDownloads();
   });
 }

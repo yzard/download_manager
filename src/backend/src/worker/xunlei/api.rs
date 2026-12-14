@@ -41,6 +41,9 @@ pub(super) fn captcha(
     request: RequestBuilder,
     config: &XunleiSettings,
 ) -> io::Result<RequestBuilder> {
+    if config.captcha_token.is_empty() {
+        return Ok(request);
+    }
     let mut value =
         reqwest::header::HeaderValue::from_str(&config.captcha_token).map_err(|_| invalid())?;
     value.set_sensitive(true);

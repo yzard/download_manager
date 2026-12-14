@@ -192,7 +192,10 @@ pub struct XunleiSettings {
     pub account_id: Option<String>,
     #[serde(default)]
     pub auth_version: u64,
+    #[serde(default)]
     pub captcha_token: String,
+    #[serde(default)]
+    pub workers: Option<u8>,
     pub device_id: String,
     pub client_id: String,
     pub monitor_directory: String,
@@ -202,11 +205,14 @@ pub struct XunleiSettings {
 }
 
 impl XunleiSettings {
+    pub fn workers(&self) -> u8 {
+        self.workers.unwrap_or(8)
+    }
+
     // Only the service can set account binding, expiry and credential revision.
     pub fn merge(&mut self, old: &Self, clear_refresh: bool) {
         for (value, saved) in [
             (&mut self.access_token, &old.access_token),
-            (&mut self.captcha_token, &old.captcha_token),
             (&mut self.client_id, &old.client_id),
             (&mut self.device_id, &old.device_id),
         ] {
@@ -225,6 +231,11 @@ impl XunleiSettings {
         let new_identity = self.access_token != old.access_token
             || self.device_id != old.device_id
             || self.client_id != old.client_id;
+        self.workers = self.workers.or(old.workers);
+        self.captcha_token = self.captcha_token.trim().to_owned();
+        if self.captcha_token.is_empty() && !new_identity {
+            self.captcha_token = old.captcha_token.clone();
+        }
         self.refresh_token = self.refresh_token.trim().to_owned();
         if clear_refresh {
             self.refresh_token.clear();
@@ -254,11 +265,13 @@ impl XunleiSettings {
         .iter()
         .any(|value| value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()))
             || self.access_token.is_empty()
-            || self.captcha_token.is_empty()
             || self.device_id.is_empty()
             || self.client_id.is_empty()
         {
             return Err("invalidXunleiTokens");
+        }
+        if !(1..=16).contains(&self.workers()) {
+            return Err("invalidXunleiWorkers");
         }
         if self.check_interval_seconds == 0 {
             return Err("invalidCheckInterval");

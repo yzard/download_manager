@@ -264,7 +264,7 @@ impl Xunlei {
             }
             config.captcha_token = data["captcha_token"]
                 .as_str()
-                .filter(|token| *token != previous.captcha_token)
+                .filter(|token| !token.is_empty() && *token != previous.captcha_token)
                 .ok_or_else(login_required)?
                 .to_owned();
             config.validate().map_err(|_| login_required())?;

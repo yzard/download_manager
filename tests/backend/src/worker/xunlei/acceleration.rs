@@ -113,9 +113,16 @@ impl Server {
         }
     }
     async fn start(&self, state: &watch::Sender<Membership>, offset: u64) -> Source {
-        Source::start(&Client::new(), &self.metadata, state.clone(), offset, TOTAL)
-            .await
-            .unwrap()
+        Source::start(
+            &Client::new(),
+            &self.metadata,
+            state.clone(),
+            offset,
+            TOTAL,
+            8,
+        )
+        .await
+        .unwrap()
     }
 }
 
@@ -193,4 +200,57 @@ async fn expired_membership_uses_only_standard_and_renewal_enables_preferred() {
     assert_eq!(state.borrow().mode, Some("original"));
     assert_eq!(src.next(offset, TOTAL).await.unwrap().unwrap().len(), 4);
     assert_eq!(server.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn slow_range_retries_only_the_unreceived_suffix() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let mut held = Vec::new();
+        for (begin, body) in [(0, "abc"), (3, "def")] {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 2048];
+            let mut n = 0;
+            while !buf[..n].ends_with(b"\r\n\r\n") {
+                let got = conn.read(&mut buf[n..]).await.unwrap();
+                assert_ne!(got, 0);
+                n += got;
+            }
+            assert!(
+                String::from_utf8_lossy(&buf[..n])
+                    .to_lowercase()
+                    .contains(&format!("range: bytes={begin}-5"))
+            );
+            conn.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {begin}-5/6\r\nContent-Length: {}\r\n\r\n{body}",6-begin).as_bytes()).await.unwrap();
+            held.push(conn);
+        }
+    });
+    let (_, bytes) = read_range(
+        &Client::new(),
+        &url,
+        0,
+        6,
+        6,
+        std::time::Duration::from_millis(250),
+    )
+    .await
+    .unwrap();
+    peer.await.unwrap();
+    assert_eq!(bytes, b"abcdef");
+}
+
+#[tokio::test]
+async fn configured_limit_bounds_inflight_and_ready_blocks() {
+    let server = Server::new(None).await;
+    let client = Client::new();
+    let url = server.metadata.preferred.unwrap();
+    assert!(Ranges::new(&client, &url, 0, TOTAL, 1).is_none());
+    for workers in [2, 4, 8] {
+        let mut ranges = Ranges::new(&client, &url, 0, TOTAL, workers).unwrap();
+        ranges.next(0).await.unwrap();
+        assert_eq!(ranges.scheduled, TOTAL.min(BLOCK * u64::from(workers)));
+        ranges.stop().await;
+    }
 }

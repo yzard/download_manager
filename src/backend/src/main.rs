@@ -622,6 +622,7 @@ async fn update_download(
 
 #[derive(Serialize)]
 struct XunleiView {
+    workers: u8,
     membership: Membership,
     #[serde(flatten)]
     provider: ProviderView,
@@ -644,6 +645,7 @@ async fn xunlei_settings(
 
 fn xunlei_view(config: &XunleiSettings, membership: Membership) -> XunleiView {
     XunleiView {
+        workers: config.workers(),
         membership,
         auto_refresh: !config.refresh_token.is_empty(),
         expires_at: config.expires_at,

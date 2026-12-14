@@ -70,13 +70,13 @@ impl Mock {
                     assert!(!request.headers().contains_key("authorization"));
                     let body:Value=serde_json::from_slice(&axum::body::to_bytes(request.into_body(),8192).await.unwrap()).unwrap();
                     assert_eq!(body["meta"]["user_id"],"account");
-                    assert_eq!(body["captcha_token"],"captcha");
+                    assert!(matches!(body["captcha_token"].as_str(),Some("captcha"|"")));
                     assert_eq!(body["client_id"],"client");
                     assert_eq!(body["device_id"],"device");
                     assert!(body["action"].as_str().unwrap().ends_with("/files"));
                 } else if request.uri().query()==Some("space=test") {
-                    let header = request.headers().get("x-captcha-token").unwrap();
-                    if header=="captcha" {return (axum::http::StatusCode::BAD_REQUEST,Json(json!({"error_code":9}))).into_response();}
+                    let header = request.headers().get("x-captcha-token").map(|v|v.to_str().unwrap()).unwrap_or_default();
+                    if header.is_empty() || header=="captcha" {return (axum::http::StatusCode::BAD_REQUEST,Json(json!({"error_code":9}))).into_response();}
                     assert_eq!(header,"rotated-captcha");
                     return Json(page(vec![])).into_response();
                 } else if request.uri().path() == "/auth/token" {
@@ -586,6 +586,7 @@ fn settings_preserve_or_clear_refresh_without_exposing_secrets() {
         ..Default::default()
     };
     switched.merge(&old, false);
+    assert!(switched.captcha_token.is_empty());
     assert_eq!(switched.access_token, "other");
     assert!(switched.refresh_token.is_empty() && switched.account_id.is_none());
     assert_eq!(switched.auth_version, 1);
@@ -682,4 +683,40 @@ async fn captcha_rotation_without_refresh_token_is_shared_and_persisted() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn setup_without_captcha_and_worker_settings() {
+    let mut raw = serde_json::to_value(credentials()).unwrap();
+    for key in ["workers", "captcha_token", "refresh_token", "account_id"] {
+        raw.as_object_mut().unwrap().remove(key);
+    }
+    let config: XunleiSettings = serde_json::from_value(raw).unwrap();
+    assert!(config.validate().is_ok());
+    assert_eq!(config.workers(), 8);
+    for workers in [0, 1, 4, 8, 16, 17] {
+        let mut edit = config.clone();
+        edit.workers = Some(workers);
+        assert_eq!(edit.validate().is_ok(), (1..=16).contains(&workers));
+        let mut old_client = config.clone();
+        old_client.merge(&edit, false);
+        assert_eq!(old_client.workers(), workers);
+    }
+    let mock = Mock::new(vec![
+        json!({"id":"account"}),
+        json!({"captcha_token":"rotated-captcha"}),
+    ])
+    .await;
+    let provider = login_provider(&mock, config);
+    let client = &mock.session.api;
+    provider.account(client, 0).await.unwrap();
+    provider
+        .get(
+            client,
+            client.get(&mock.session.files).query(&[("space", "test")]),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(provider.latest(0).unwrap().captcha_token, "rotated-captcha");
 }

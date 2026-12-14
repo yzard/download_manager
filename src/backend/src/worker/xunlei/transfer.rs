@@ -106,6 +106,7 @@ impl Transfer {
         path: PathBuf,
         metadata: Metadata,
         membership: tokio::sync::watch::Sender<Membership>,
+        workers: u8,
     ) -> io::Result<Self> {
         let parent = path.parent().ok_or_else(changed)?;
         if parent.canonicalize()? != parent {
@@ -132,7 +133,9 @@ impl Transfer {
                 return Err(changed());
             }
             if offset < total {
-                source = Some(Source::start(client, &metadata, membership, offset, total).await?);
+                source = Some(
+                    Source::start(client, &metadata, membership, offset, total, workers).await?,
+                );
             }
             output = Some(handle);
         }
