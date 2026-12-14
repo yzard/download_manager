@@ -39,6 +39,8 @@ fn selects_binary_or_explicit_original_never_transcode() {
         links(&data),
         (Some("ordinary".into()), Some("binary".into()))
     );
+    data["links"]["application/octet-stream"] = json!("ordinary");
+    assert_eq!(links(&data).1.as_deref(), Some("original"));
     data["links"] = Value::Null;
     assert_eq!(links(&data).1.as_deref(), Some("original"));
     data["medias"][1]["is_origin"] = json!(false);

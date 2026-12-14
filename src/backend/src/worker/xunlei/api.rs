@@ -32,6 +32,7 @@ pub(super) fn client(config: &XunleiSettings) -> io::Result<Client> {
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
+        .connect_timeout(Duration::from_secs(7))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(network)
@@ -61,10 +62,21 @@ impl ReadError {
 }
 
 pub(super) async fn read(request: RequestBuilder) -> Result<Value, ReadError> {
-    let response = request
-        .send()
-        .await
-        .map_err(|e| ReadError::Other(network(e)))?;
+    // Some DNS answers accept TCP but stall during TLS. Retry only read-only
+    // requests before a response, never a token exchange or trash operation.
+    let mut retries = 2;
+    let response = loop {
+        let attempt = request
+            .try_clone()
+            .ok_or_else(|| ReadError::Other(invalid()))?;
+        match attempt.send().await {
+            Ok(response) => break response,
+            Err(error) if retries > 0 && (error.is_connect() || error.is_timeout()) => {
+                retries -= 1;
+            }
+            Err(error) => return Err(ReadError::Other(network(error))),
+        }
+    };
     let status = response.status();
     let data = response.json::<Value>().await.unwrap_or(Value::Null);
     let code = data["error_code"].as_i64();

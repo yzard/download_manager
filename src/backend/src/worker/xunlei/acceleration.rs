@@ -76,16 +76,20 @@ fn url(value: &Value) -> Option<&str> {
 // Only use original file representations. The first media is often a transcode.
 pub(super) fn links(data: &Value) -> (Option<String>, Option<String>) {
     let ordinary = url(&data["web_content_link"]).or_else(|| url(&data["original_url"]));
+    // Xunlei often repeats the ordinary URL in the binary slot. Keep looking
+    // for a distinct original instead of treating that duplicate as a VIP link.
+    let distinct = |link: &&str| Some(*link) != ordinary;
     let preferred = url(&data["links"]["application/octet-stream"])
+        .filter(distinct)
         .or_else(|| {
             data["medias"]
                 .as_array()?
                 .iter()
                 .filter(|media| media["is_origin"] == true)
-                .find_map(|media| url(&media["link"]))
+                .filter_map(|media| url(&media["link"]))
+                .find(distinct)
         })
-        .or_else(|| url(&data["url"]))
-        .filter(|link| Some(*link) != ordinary);
+        .or_else(|| url(&data["url"]).filter(distinct));
     (ordinary.map(str::to_owned), preferred.map(str::to_owned))
 }
 
