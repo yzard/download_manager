@@ -112,7 +112,7 @@ impl Server {
             calls,
         }
     }
-    async fn start(&self, state: &watch::Sender<Membership>, offset: u64) -> Source {
+    fn start(&self, state: &watch::Sender<Membership>, offset: u64) -> Source {
         Source::start(
             &Client::new(),
             &self.metadata,
@@ -121,7 +121,6 @@ impl Server {
             TOTAL,
             8,
         )
-        .await
         .unwrap()
     }
 }
@@ -130,7 +129,7 @@ impl Server {
 async fn ordered_bounded_ranges_survive_interrupted_poll_and_short_tail() {
     let server = Server::new(None).await;
     let state = watch::channel(member()).0;
-    let mut src = server.start(&state, 0).await;
+    let mut src = server.start(&state, 0);
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(5), src.next(0, TOTAL))
             .await
@@ -152,7 +151,7 @@ async fn ordered_bounded_ranges_survive_interrupted_poll_and_short_tail() {
 async fn expiry_discards_read_ahead_and_resumes_at_exact_checkpoint() {
     let server = Server::new(None).await;
     let state = watch::channel(member()).0;
-    let mut src = server.start(&state, 7).await;
+    let mut src = server.start(&state, 7);
     let first = src.next(7, TOTAL).await.unwrap().unwrap();
     assert_eq!(first.len() as u64, BLOCK);
     state.send_modify(|m| m.expires_at = Some(1));
@@ -170,10 +169,10 @@ async fn expiry_discards_read_ahead_and_resumes_at_exact_checkpoint() {
 
 #[tokio::test]
 async fn denied_ignored_or_invalid_range_falls_back_without_restarting() {
-    for code in [403, 503, 200, 206] {
+    for code in [200, 206] {
         let server = Server::new(Some(code)).await;
         let state = watch::channel(member()).0;
-        let mut src = server.start(&state, 11).await;
+        let mut src = server.start(&state, 11);
         assert!(src.next(11, TOTAL).await.unwrap().is_some());
         assert_eq!(state.borrow().mode, Some("standard"));
         assert!(
@@ -191,14 +190,14 @@ async fn expired_membership_uses_only_standard_and_renewal_enables_preferred() {
     let server = Server::new(None).await;
     let state = watch::channel(Membership::default()).0;
     let offset = TOTAL - 4;
-    let mut src = server.start(&state, offset).await;
-    assert_eq!(state.borrow().mode, Some("standard"));
+    let mut src = server.start(&state, offset);
     assert_eq!(src.next(offset, TOTAL).await.unwrap().unwrap().len(), 4);
+    assert_eq!(state.borrow().mode, Some("standard"));
     drop(src);
     state.send_replace(member());
-    let mut src = server.start(&state, offset).await;
-    assert_eq!(state.borrow().mode, Some("original"));
+    let mut src = server.start(&state, offset);
     assert_eq!(src.next(offset, TOTAL).await.unwrap().unwrap().len(), 4);
+    assert_eq!(state.borrow().mode, Some("original"));
     assert_eq!(server.calls.lock().unwrap().len(), 2);
 }
 
@@ -253,4 +252,64 @@ async fn configured_limit_bounds_inflight_and_ready_blocks() {
         assert_eq!(ranges.scheduled, TOTAL.min(BLOCK * u64::from(workers)));
         ranges.stop().await;
     }
+}
+
+#[tokio::test]
+async fn expired_ranges_request_link_renewal_without_retrying_stale_url() {
+    for code in [401, 403, 410] {
+        let server = Server::new(Some(code)).await;
+        let state = watch::channel(member()).0;
+        let mut source = server.start(&state, 0);
+        let error = source.next(0, TOTAL).await.unwrap_err();
+        assert!(renew_link(&error));
+        source.stop().await;
+        assert!(
+            server
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(path, _)| path == "/preferred")
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_errors_back_off_twice_before_renewal() {
+    let server = Server::new(Some(503)).await;
+    let start = tokio::time::Instant::now();
+    let result = read_range(
+        &Client::new(),
+        server.metadata.preferred.as_deref().unwrap(),
+        0,
+        10,
+        TOTAL,
+        IDLE,
+    )
+    .await;
+    assert!(renew_link(&result.unwrap_err()));
+    assert_eq!(server.calls.lock().unwrap().len(), 3);
+    assert!(start.elapsed() >= Duration::from_secs(15));
+}
+
+#[tokio::test]
+async fn small_continuous_chunks_are_not_stalled() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 2048];
+        assert!(conn.read(&mut buf).await.unwrap() > 0);
+        conn.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\n\r\n").await.unwrap();
+        for b in b"abcdef" {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            conn.write_all(&[*b]).await.unwrap();
+        }
+    });
+    let (_, data) = read_range(&Client::new(), &url, 0, 6, 6, Duration::from_millis(300))
+        .await
+        .unwrap();
+    peer.await.unwrap();
+    assert_eq!(data, b"abcdef");
 }

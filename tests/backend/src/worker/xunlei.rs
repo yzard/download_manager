@@ -87,6 +87,8 @@ impl Mock {
                     assert_eq!(body,json!({"grant_type":"refresh_token","client_id":"client","refresh_token":"refresh"}));
                 } else if request.uri().path()=="/user/me" {
                     assert!(matches!(request.headers().get("authorization").and_then(|v| v.to_str().ok()),Some("Bearer new"|"Bearer original")));
+                } else if request.uri().path() == "/expired" {
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
                 } else if request.uri().path() == "/files/content" {
                     return match request.headers().get("range") {
                         Some(v) if v == "bytes=1-" => Response::builder()
@@ -288,6 +290,11 @@ async fn rejects_wrong_range_checksum_and_incomplete_existing_file() {
                 TransferEvent::Finished(_, Some(FailureReason::ChecksumMismatch))
             ));
             assert!(!mock.session.root.join("a.bin").exists());
+        } else if name == "part" {
+            assert!(matches!(
+                transfer.unwrap().next().await.unwrap(),
+                TransferEvent::Finished(_, Some(FailureReason::InvalidResponse))
+            ));
         } else {
             assert!(transfer.is_err())
         }
@@ -721,4 +728,53 @@ async fn setup_without_captcha_and_worker_settings() {
         .await
         .unwrap();
     assert_eq!(provider.latest(0).unwrap().captcha_token, "rotated-captcha");
+}
+
+#[tokio::test]
+async fn expired_link_resumes_only_matching_remote_at_saved_offset() {
+    for hash in [GCID, "1111111111111111111111111111111111111111"] {
+        let mut mock = Mock::new(vec![page(vec![entry()]), metadata(hash)]).await;
+        let task = file();
+        let path = mock.session.root.join("a.bin");
+        let part = mock.session.root.join(format!(".xunlei-part-{}", task.id));
+        fs::write(&part, b"a").unwrap();
+        let settings = mock.settings().borrow().clone();
+        mock.session.provider = Xunlei::new(
+            watch::channel(settings).0,
+            Arc::default(),
+            &mock._dir.path().join("retry.sqlite3"),
+        );
+        let expired = api::Metadata {
+            link: Some(format!(
+                "{}/expired",
+                mock.session.files.trim_end_matches("/files")
+            )),
+            preferred: None,
+            hash: Some(GCID.to_owned()),
+        };
+        let mut t = Transfer::start(&mock.session, &task, path.clone(), expired).unwrap();
+        assert!(
+            matches!(t.next().await.unwrap(),TransferEvent::Progress(p) if p.status==DownloadState::Retrying && p.downloaded==1)
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), t.next())
+                .await
+                .is_err()
+        );
+        if hash == GCID {
+            assert!(
+                matches!(t.next().await.unwrap(),TransferEvent::Progress(p) if p.downloaded==3)
+            );
+            assert!(
+                matches!(t.next().await.unwrap(),TransferEvent::Finished(p,None) if p.status==DownloadState::Complete)
+            );
+            assert_eq!(fs::read(path).unwrap(), b"abc");
+        } else {
+            assert!(matches!(
+                t.next().await.unwrap(),
+                TransferEvent::Finished(_, Some(FailureReason::FileChanged))
+            ));
+            assert_eq!(fs::read(part).unwrap(), b"a");
+        }
+    }
 }

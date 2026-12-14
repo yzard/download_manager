@@ -61,6 +61,11 @@ impl Xunlei {
         }
     }
 
+    pub(super) fn is_current(&self, session: &super::Session) -> bool {
+        use crate::worker::DownloadSession;
+        session.current(&self.settings.borrow())
+    }
+
     pub(super) fn latest(&self, revision: u64) -> io::Result<XunleiSettings> {
         let current = self.settings.borrow();
         if current.xunlei.auth_version != revision {

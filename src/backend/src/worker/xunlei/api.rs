@@ -31,8 +31,8 @@ pub(super) fn client(config: &XunleiSettings) -> io::Result<Client> {
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
-        .connect_timeout(Duration::from_secs(7))
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(60))
         .build()
         .map_err(network)
 }

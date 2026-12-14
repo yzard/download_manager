@@ -1,16 +1,21 @@
-use super::{Membership, acceleration::Source, api::Metadata, changed, invalid};
+use super::{
+    Session,
+    acceleration::{Source, renew_link},
+    api::Metadata,
+    changed, invalid,
+};
 use crate::worker::{
     Download, DownloadState, DownloadTransfer, FailureReason, LocalProgress, LocalProgressKind,
     TransferEvent, TransferProgress,
 };
-use reqwest::Client;
+
 use sha1::{Digest, Sha1};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 fn partial(path: &Path, id: &str) -> PathBuf {
@@ -84,7 +89,12 @@ fn verify(path: &Path, size: u64, expected: &str) -> io::Result<Stamp> {
     Ok(before)
 }
 
+const LINK_DELAYS: [u64; 4] = [15, 20, 25, 30];
+
 pub struct Transfer {
+    session: Session,
+    renewals: usize,
+    retry_at: Option<tokio::time::Instant>,
     pub(super) file: Download,
     pub(super) hash: Option<String>,
     path: PathBuf,
@@ -100,13 +110,11 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    pub(super) async fn start(
-        client: &Client,
+    pub(super) fn start(
+        session: &Session,
         file: &Download,
         path: PathBuf,
         metadata: Metadata,
-        membership: tokio::sync::watch::Sender<Membership>,
-        workers: u8,
     ) -> io::Result<Self> {
         let parent = path.parent().ok_or_else(changed)?;
         if parent.canonicalize()? != parent {
@@ -133,13 +141,24 @@ impl Transfer {
                 return Err(changed());
             }
             if offset < total {
-                source = Some(
-                    Source::start(client, &metadata, membership, offset, total, workers).await?,
-                );
+                source = Some(Source::start(
+                    &session.content,
+                    &metadata,
+                    session.provider.membership.clone(),
+                    offset,
+                    total,
+                    session
+                        .provider
+                        .latest(session.config.auth_version)?
+                        .workers(),
+                )?);
             }
             output = Some(handle);
         }
         Ok(Self {
+            session: session.clone(),
+            renewals: 0,
+            retry_at: None,
             file: file.clone(),
             hash: metadata.hash,
             path,
@@ -191,12 +210,47 @@ impl Transfer {
         }
     }
 
+    async fn reopen(&mut self, deadline: tokio::time::Instant) -> io::Result<()> {
+        tokio::time::sleep_until(deadline).await;
+        let session = &self.session;
+        if !session.provider.is_current(session) {
+            return Err(changed());
+        }
+        let mut metadata = session.lookup(&self.file).await?.ok_or_else(changed)?;
+        if !session.provider.is_current(session) || metadata.hash != self.hash {
+            return Err(changed());
+        }
+        let mut workers = session
+            .provider
+            .latest(session.config.auth_version)?
+            .workers();
+        if self.renewals == LINK_DELAYS.len() {
+            workers = 1;
+            if metadata.link.is_some() {
+                metadata.preferred = None;
+            }
+        }
+        self.source = Some(Source::start(
+            &session.content,
+            &metadata,
+            session.provider.membership.clone(),
+            self.bytes,
+            self.file.source_size,
+            workers,
+        )?);
+        self.retry_at = None;
+        Ok(())
+    }
+
     async fn advance(&mut self) -> io::Result<TransferEvent> {
         if self.existing {
             return Ok(TransferEvent::Finished(
                 self.progress(DownloadState::Existing),
                 None,
             ));
+        }
+        if let Some(deadline) = self.retry_at {
+            self.reopen(deadline).await?;
         }
         let size = self.file.source_size;
         if let Some(source) = &mut self.source {
@@ -260,6 +314,27 @@ impl DownloadTransfer for Transfer {
     async fn next(&mut self) -> io::Result<TransferEvent> {
         Ok(match self.advance().await {
             Ok(event) => event,
+            Err(error)
+                if self.renewals < LINK_DELAYS.len()
+                    && (renew_link(&error)
+                        || ((self.source.is_some() || self.retry_at.is_some())
+                            && matches!(
+                                FailureReason::from(&error),
+                                FailureReason::Timeout | FailureReason::Network
+                            ))) =>
+            {
+                let delay = LINK_DELAYS[self.renewals];
+                self.renewals += 1;
+                self.retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+                eprintln!(
+                    "xunlei: download link retry: {} delay={delay}s",
+                    FailureReason::from(&error)
+                );
+                if let Some(mut source) = self.source.take() {
+                    source.stop().await;
+                }
+                TransferEvent::Progress(self.progress(DownloadState::Retrying))
+            }
             Err(error) => TransferEvent::Finished(
                 self.progress(DownloadState::Failed),
                 Some(FailureReason::from(&error)),

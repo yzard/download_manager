@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use transfer::Transfer;
 
 pub use login::Xunlei;
+#[derive(Clone)]
 pub struct Session {
     provider: Xunlei,
     api: reqwest::Client,
@@ -55,8 +56,8 @@ impl DownloadProvider for Xunlei {
             // Signed download URLs never receive the API client's credentials.
             content: reqwest::Client::builder()
                 .https_only(true)
-                .connect_timeout(Duration::from_secs(15))
-                .read_timeout(Duration::from_secs(45))
+                .connect_timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(120))
                 .build()
                 .map_err(api::network)?,
             api,
@@ -134,15 +135,7 @@ impl DownloadSession for Session {
         let metadata = self.lookup(file).await?.ok_or_else(changed)?;
         let path = self.destination(&file.path)?;
         crate::settings::prepare_under(&self.root, path.parent().ok_or_else(changed)?)?;
-        Transfer::start(
-            &self.content,
-            file,
-            path,
-            metadata,
-            self.provider.membership.clone(),
-            self.provider.latest(self.config.auth_version)?.workers(),
-        )
-        .await
+        Transfer::start(self, file, path, metadata)
     }
     async fn recycle(
         &self,

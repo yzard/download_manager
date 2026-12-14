@@ -9,7 +9,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -108,6 +108,10 @@ async fn open(
         request = request.header(RANGE, format!("bytes={start}-"));
     }
     let response = request.send().await.map_err(network)?;
+    let code = response.status().as_u16();
+    if matches!(code, 401 | 403 | 410 | 502..=504) {
+        return Err(io::Error::other(FailureReason::ProviderError(code.into())));
+    }
     let valid = match response.status() {
         StatusCode::OK => start == 0 && end == total && !range,
         StatusCode::PARTIAL_CONTENT => {
@@ -126,74 +130,74 @@ async fn open(
 }
 
 const BLOCK: u64 = 8 * 1024 * 1024;
-const PROGRESS: usize = 1024 * 1024;
-const SLOW: std::time::Duration = std::time::Duration::from_secs(8);
+const IDLE: Duration = Duration::from_secs(30);
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
 
-// Keep partial bytes private until the entire range is verified. A retry
-// requests only the missing suffix, leaving sibling requests untouched.
+pub(super) fn renew_link(error: &io::Error) -> bool {
+    matches!(
+        FailureReason::from(error),
+        FailureReason::ProviderError(401 | 403 | 410 | 502..=504)
+    )
+}
+
+// Opening the connection has its own timeout. Only count inactivity after
+// headers arrive, and reset the clock on every nonempty body fragment.
 async fn read_range(
     client: &Client,
     url: &str,
     start: u64,
     end: u64,
     total: u64,
-    slow: std::time::Duration,
+    idle: Duration,
 ) -> io::Result<(u64, Vec<u8>)> {
-    use tokio::time::{Instant, timeout_at};
+    use tokio::time::{Instant, sleep, timeout_at};
     let length = (end - start) as usize;
     let mut bytes = Vec::with_capacity(length);
-    for attempt in 0..=2 {
-        let mut mark = bytes.len();
-        let mut deadline = Instant::now() + slow;
+    let mut delays = RETRY_DELAYS.into_iter();
+    loop {
         let read = async {
-            let mut response = timeout_at(
-                deadline,
-                open(client, url, start + mark as u64, end, total, true),
-            )
-            .await
-            .map_err(|_| io::Error::other(FailureReason::Timeout))??;
-            while bytes.len() < length {
-                let chunk = timeout_at(deadline, response.chunk())
-                    .await
-                    .map_err(|_| io::Error::other(FailureReason::Timeout))?
-                    .map_err(network)?
-                    .ok_or_else(|| io::Error::other(FailureReason::Network))?;
+            let mut response =
+                open(client, url, start + bytes.len() as u64, end, total, true).await?;
+            let mut deadline = Instant::now() + idle;
+            while let Some(chunk) = timeout_at(deadline, response.chunk())
+                .await
+                .map_err(|_| io::Error::other(FailureReason::Timeout))?
+                .map_err(network)?
+            {
                 if chunk.len() > length - bytes.len() {
                     return Err(invalid());
                 }
-                bytes.extend_from_slice(&chunk);
-                if bytes.len() - mark >= PROGRESS {
-                    mark = bytes.len();
-                    deadline = Instant::now() + slow;
+                if !chunk.is_empty() {
+                    bytes.extend_from_slice(&chunk);
+                    deadline = Instant::now() + idle;
                 }
             }
-            if timeout_at(deadline, response.chunk())
-                .await
-                .map_err(|_| invalid())?
-                .map_err(network)?
-                .is_some()
-            {
-                return Err(invalid());
+            if bytes.len() != length {
+                return Err(io::Error::other(FailureReason::Network));
             }
             Ok(())
         }
         .await;
-        match read {
-            Ok(()) => return Ok((start, bytes)),
-            Err(err)
-                if attempt < 2
-                    && bytes.len() < length
-                    && matches!(
-                        FailureReason::from(&err),
-                        FailureReason::Timeout | FailureReason::Network
-                    ) =>
-            {
-                eprintln!("xunlei: range retry: {}", FailureReason::from(&err));
-            }
-            Err(err) => return Err(err),
+        let Err(err) = read else {
+            return Ok((start, bytes));
+        };
+        let reason = FailureReason::from(&err);
+        if bytes.len() == length
+            || !matches!(
+                reason,
+                FailureReason::Timeout
+                    | FailureReason::Network
+                    | FailureReason::ProviderError(502..=504)
+            )
+        {
+            return Err(err);
         }
+        let Some(delay) = delays.next() else {
+            return Err(err);
+        };
+        eprintln!("xunlei: range retry: {reason} delay={}s", delay.as_secs());
+        sleep(delay).await;
     }
-    unreachable!()
 }
 
 // Only the transfer writes to disk. Read ahead one block per worker and hand
@@ -233,7 +237,7 @@ impl Ranges {
             let client = self.client.clone();
             let url = self.url.clone();
             self.jobs
-                .spawn(async move { read_range(&client, &url, start, end, total, SLOW).await });
+                .spawn(async move { read_range(&client, &url, start, end, total, IDLE).await });
         }
         loop {
             if let Some(bytes) = self.ready.remove(&offset) {
@@ -282,7 +286,7 @@ impl Source {
         }
     }
 
-    pub(super) async fn start(
+    pub(super) fn start(
         client: &Client,
         metadata: &Metadata,
         membership: watch::Sender<Membership>,
@@ -308,7 +312,7 @@ impl Source {
         } else {
             None
         };
-        let mut source = Self {
+        let source = Self {
             client: client.clone(),
             membership,
             ordinary: metadata.link.clone(),
@@ -317,9 +321,7 @@ impl Source {
             body: None,
             using_preferred: false,
         };
-        if source.ranges.is_none() {
-            source.connect(offset, total).await?;
-        } else {
+        if source.ranges.is_some() {
             source.set_mode(Some("parallel"));
             eprintln!("xunlei: parallel transfer started workers={workers}");
         }
@@ -338,7 +340,7 @@ impl Source {
                     self.body = Some(response);
                     return Ok(());
                 }
-                Err(e) if self.ordinary.is_none() => return Err(e),
+                Err(e) if renew_link(&e) || self.ordinary.is_none() => return Err(e),
                 Err(_) => {}
             }
         }
@@ -358,6 +360,7 @@ impl Source {
             if active {
                 match ranges.next(offset).await {
                     Ok(bytes) => return Ok(Some(bytes)),
+                    Err(err) if renew_link(&err) => return Err(err),
                     Err(err) => eprintln!("xunlei: range failed: {}", FailureReason::from(&err)),
                 }
             }
