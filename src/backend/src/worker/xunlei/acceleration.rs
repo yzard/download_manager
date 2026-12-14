@@ -129,7 +129,10 @@ async fn open(
     Ok(response)
 }
 
-const BLOCK: u64 = 8 * 1024 * 1024;
+pub(super) const BLOCK: u64 = 8 * 1024 * 1024;
+pub(super) fn verified(hash: &str) -> bool {
+    hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
 const IDLE: Duration = Duration::from_secs(30);
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
 
@@ -138,6 +141,54 @@ pub(super) fn renew_link(error: &io::Error) -> bool {
         FailureReason::from(error),
         FailureReason::ProviderError(401 | 403 | 410 | 502..=504)
     )
+}
+
+async fn fill_range(
+    client: &Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+    idle: Duration,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    use tokio::time::{Instant, timeout_at};
+    let length = (end - start) as usize;
+    let mut response = open(client, url, start + bytes.len() as u64, end, total, true).await?;
+    let mut deadline = Instant::now() + idle;
+    while let Some(chunk) = timeout_at(deadline, response.chunk())
+        .await
+        .map_err(|_| io::Error::other(FailureReason::Timeout))?
+        .map_err(network)?
+    {
+        if chunk.len() > length - bytes.len() {
+            return Err(invalid());
+        }
+        if !chunk.is_empty() {
+            bytes.extend_from_slice(&chunk);
+            deadline = Instant::now() + idle;
+        }
+    }
+    if bytes.len() != length {
+        return Err(io::Error::other(FailureReason::Network));
+    }
+    Ok(())
+}
+
+pub(super) async fn sample(
+    client: &Client,
+    url: &str,
+    start: u64,
+    total: u64,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(BLOCK as usize);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        fill_range(client, url, start, start + BLOCK, total, IDLE, &mut bytes),
+    )
+    .await
+    .map_err(|_| io::Error::other(FailureReason::Timeout))??;
+    Ok(bytes)
 }
 
 // Opening the connection has its own timeout. Only count inactivity after
@@ -150,34 +201,12 @@ async fn read_range(
     total: u64,
     idle: Duration,
 ) -> io::Result<(u64, Vec<u8>)> {
-    use tokio::time::{Instant, sleep, timeout_at};
+    use tokio::time::sleep;
     let length = (end - start) as usize;
     let mut bytes = Vec::with_capacity(length);
     let mut delays = RETRY_DELAYS.into_iter();
     loop {
-        let read = async {
-            let mut response =
-                open(client, url, start + bytes.len() as u64, end, total, true).await?;
-            let mut deadline = Instant::now() + idle;
-            while let Some(chunk) = timeout_at(deadline, response.chunk())
-                .await
-                .map_err(|_| io::Error::other(FailureReason::Timeout))?
-                .map_err(network)?
-            {
-                if chunk.len() > length - bytes.len() {
-                    return Err(invalid());
-                }
-                if !chunk.is_empty() {
-                    bytes.extend_from_slice(&chunk);
-                    deadline = Instant::now() + idle;
-                }
-            }
-            if bytes.len() != length {
-                return Err(io::Error::other(FailureReason::Network));
-            }
-            Ok(())
-        }
-        .await;
+        let read = fill_range(client, url, start, end, total, idle, &mut bytes).await;
         let Err(err) = read else {
             return Ok((start, bytes));
         };
@@ -267,6 +296,7 @@ pub(super) struct Source {
     ranges: Option<Ranges>,
     body: Option<Response>,
     using_preferred: bool,
+    restored: bool,
 }
 
 impl Drop for Source {
@@ -276,6 +306,34 @@ impl Drop for Source {
 }
 
 impl Source {
+    pub(super) fn single(&self) -> bool {
+        self.ranges.is_none()
+    }
+
+    pub(super) fn promote(
+        &mut self,
+        metadata: Metadata,
+        offset: u64,
+        total: u64,
+        workers: u8,
+    ) -> bool {
+        let Some(url) = metadata.preferred.as_ref().or(metadata.link.as_ref()) else {
+            return false;
+        };
+        let Some(ranges) = Ranges::new(&self.client, url, offset, total, workers) else {
+            return false;
+        };
+        self.ranges = Some(ranges);
+        self.restored = true;
+        self.body = None;
+        self.ordinary = metadata.link;
+        self.preferred = metadata.preferred;
+        self.using_preferred = false;
+        self.set_mode(Some("parallel"));
+        eprintln!("xunlei: parallel transfer restored workers={workers}");
+        true
+    }
+
     fn set_mode(&self, mode: Option<&'static str>) {
         self.membership.send_modify(|state| state.mode = mode);
     }
@@ -294,11 +352,8 @@ impl Source {
         total: u64,
         workers: u8,
     ) -> io::Result<Self> {
-        let verified = metadata
-            .hash
-            .as_ref()
-            .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-        let accelerate = membership.borrow().current().active && verified;
+        let accelerate =
+            membership.borrow().current().active && metadata.hash.as_deref().is_some_and(verified);
         let preferred = metadata
             .preferred
             .clone()
@@ -320,6 +375,7 @@ impl Source {
             ranges,
             body: None,
             using_preferred: false,
+            restored: false,
         };
         if source.ranges.is_some() {
             source.set_mode(Some("parallel"));
@@ -360,7 +416,9 @@ impl Source {
             if active {
                 match ranges.next(offset).await {
                     Ok(bytes) => return Ok(Some(bytes)),
-                    Err(err) if renew_link(&err) => return Err(err),
+                    Err(err) if renew_link(&err) && (!self.restored || self.ordinary.is_none()) => {
+                        return Err(err);
+                    }
                     Err(err) => eprintln!("xunlei: range failed: {}", FailureReason::from(&err)),
                 }
             }

@@ -61,6 +61,16 @@ impl Xunlei {
         }
     }
 
+    // The recovery check runs for every chunk. Avoid cloning credentials.
+    pub(super) fn workers(&self, revision: u64) -> u8 {
+        let settings = self.settings.borrow();
+        if settings.xunlei.auth_version == revision {
+            settings.xunlei.workers()
+        } else {
+            1
+        }
+    }
+
     pub(super) fn is_current(&self, session: &super::Session) -> bool {
         use crate::worker::DownloadSession;
         session.current(&self.settings.borrow())
@@ -302,8 +312,13 @@ impl Xunlei {
             config.account_id = Some(account.clone());
             self.persist(config).await?;
         }
-        self.membership
-            .send_replace(Membership::parse(&me, revision));
+        self.membership.send_modify(|old| {
+            let mut state = Membership::parse(&me, revision);
+            if old.revision == revision {
+                state.mode = old.mode;
+            }
+            *old = state;
+        });
         Ok(account)
     }
 }

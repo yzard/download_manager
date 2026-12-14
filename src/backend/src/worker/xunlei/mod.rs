@@ -2,6 +2,7 @@ mod acceleration;
 mod api;
 pub use acceleration::Membership;
 mod login;
+mod recovery;
 mod transfer;
 
 use super::{Download, DownloadProvider, DownloadSession, FailureReason, RemoteFile, queue};
@@ -70,6 +71,21 @@ impl DownloadProvider for Xunlei {
 }
 
 impl Session {
+    async fn fresh_metadata(
+        &self,
+        file: &Download,
+        hash: Option<&str>,
+    ) -> io::Result<api::Metadata> {
+        if !self.provider.is_current(self) {
+            return Err(changed());
+        }
+        let metadata = self.lookup(file).await?.ok_or_else(changed)?;
+        if !self.provider.is_current(self) || metadata.hash.as_deref() != hash {
+            return Err(changed());
+        }
+        Ok(metadata)
+    }
+
     fn destination(&self, path: &str) -> io::Result<PathBuf> {
         let scope = self.config.monitor_directory.trim_end_matches('/');
         let relative = path

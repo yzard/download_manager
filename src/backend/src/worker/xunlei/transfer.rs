@@ -3,6 +3,7 @@ use super::{
     acceleration::{Source, renew_link},
     api::Metadata,
     changed, invalid,
+    recovery::Recovery,
 };
 use crate::worker::{
     Download, DownloadState, DownloadTransfer, FailureReason, LocalProgress, LocalProgressKind,
@@ -93,6 +94,7 @@ const LINK_DELAYS: [u64; 4] = [15, 20, 25, 30];
 
 pub struct Transfer {
     session: Session,
+    recovery: Recovery,
     renewals: usize,
     retry_at: Option<tokio::time::Instant>,
     pub(super) file: Download,
@@ -157,6 +159,7 @@ impl Transfer {
         }
         Ok(Self {
             session: session.clone(),
+            recovery: Recovery::default(),
             renewals: 0,
             retry_at: None,
             file: file.clone(),
@@ -213,13 +216,9 @@ impl Transfer {
     async fn reopen(&mut self, deadline: tokio::time::Instant) -> io::Result<()> {
         tokio::time::sleep_until(deadline).await;
         let session = &self.session;
-        if !session.provider.is_current(session) {
-            return Err(changed());
-        }
-        let mut metadata = session.lookup(&self.file).await?.ok_or_else(changed)?;
-        if !session.provider.is_current(session) || metadata.hash != self.hash {
-            return Err(changed());
-        }
+        let mut metadata = session
+            .fresh_metadata(&self.file, self.hash.as_deref())
+            .await?;
         let mut workers = session
             .provider
             .latest(session.config.auth_version)?
@@ -254,7 +253,17 @@ impl Transfer {
         }
         let size = self.file.source_size;
         if let Some(source) = &mut self.source {
-            if let Some(chunk) = source.next(self.bytes, size).await? {
+            if let Some(chunk) = self
+                .recovery
+                .read(
+                    source,
+                    &self.session,
+                    &self.file,
+                    self.hash.as_deref(),
+                    self.bytes,
+                )
+                .await?
+            {
                 if chunk.len() as u64 > size - self.bytes {
                     return Err(invalid());
                 }
@@ -323,6 +332,7 @@ impl DownloadTransfer for Transfer {
                                 FailureReason::Timeout | FailureReason::Network
                             ))) =>
             {
+                self.recovery.stop().await;
                 let delay = LINK_DELAYS[self.renewals];
                 self.renewals += 1;
                 self.retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
@@ -342,6 +352,7 @@ impl DownloadTransfer for Transfer {
         })
     }
     async fn stop(&mut self) -> io::Result<()> {
+        self.recovery.stop().await;
         if let Some(source) = &mut self.source {
             source.stop().await;
         }

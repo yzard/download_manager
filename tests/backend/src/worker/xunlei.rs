@@ -12,14 +12,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-fn entry() -> Value {
+pub(super) fn entry() -> Value {
     json!({"id":"f","name":"a.bin","parent_id":"","kind":"drive#file","size":"3","phase":"PHASE_TYPE_COMPLETE","trashed":false})
 }
-fn page(files: Vec<Value>) -> Value {
+pub(super) fn page(files: Vec<Value>) -> Value {
     json!({"files":files,"next_page_token":""})
 }
 
-fn file() -> Download {
+pub(super) fn file() -> Download {
     Download {
         id: queue::task_id("xunlei", "account", "f", "/a.bin", 3),
         remote_id: "f".into(),
@@ -403,7 +403,7 @@ async fn zero_byte_file_without_checksum_stays_in_cloud() {
     assert_eq!(mock.patches(), 0);
 }
 
-fn credentials() -> XunleiSettings {
+pub(super) fn credentials() -> XunleiSettings {
     XunleiSettings {
         access_token: "original".into(),
         refresh_token: "refresh".into(),
