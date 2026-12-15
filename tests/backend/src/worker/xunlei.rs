@@ -440,35 +440,37 @@ fn grant() -> Value {
 
 #[tokio::test]
 async fn expired_read_rotates_once_and_survives_restart() {
-    let mock = Mock::new(vec![
-        json!({"error_code":4122}),
-        grant(),
-        json!({"id":"account"}),
-        page(vec![entry()]),
-    ])
-    .await;
-    let provider = login_provider(&mock, credentials());
-    let client = &mock.session.api;
-    let result = provider
-        .get(client, client.get(&mock.session.files), 0)
-        .await
-        .unwrap();
-    assert_eq!(result["files"][0]["id"], "f");
-    let saved = crate::storage::load_xunlei(&mock._dir.path().join("login.sqlite3")).unwrap();
-    assert_eq!(saved.access_token, "new");
-    assert_eq!(saved.refresh_token, "rotated");
-    assert!(saved.expires_at.unwrap() > crate::auth::now().unwrap() + 3500);
-    assert!(provider.latest(0).unwrap() == saved);
-    let requests = mock.requests.lock().unwrap();
-    assert_eq!(
-        requests.as_slice(),
-        [
-            "GET /files",
-            "POST /auth/token",
-            "GET /user/me",
-            "GET /files"
-        ]
-    );
+    for code in [json!(4122), json!("4122")] {
+        let mock = Mock::new(vec![
+            json!({"error_code":code}),
+            grant(),
+            json!({"id":"account"}),
+            page(vec![entry()]),
+        ])
+        .await;
+        let provider = login_provider(&mock, credentials());
+        let client = &mock.session.api;
+        let result = provider
+            .get(client, client.get(&mock.session.files), 0)
+            .await
+            .unwrap();
+        assert_eq!(result["files"][0]["id"], "f");
+        let saved = crate::storage::load_xunlei(&mock._dir.path().join("login.sqlite3")).unwrap();
+        assert_eq!(saved.access_token, "new");
+        assert_eq!(saved.refresh_token, "rotated");
+        assert!(saved.expires_at.unwrap() > crate::auth::now().unwrap() + 3500);
+        assert!(provider.latest(0).unwrap() == saved);
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(
+            requests.as_slice(),
+            [
+                "GET /files",
+                "POST /auth/token",
+                "GET /user/me",
+                "GET /files"
+            ]
+        );
+    }
 }
 
 #[tokio::test]
@@ -911,6 +913,16 @@ async fn refresh_login_preserves_previous_session_and_reports_safe_errors() {
             "xunleiClientRejected",
         ),
         (vec![json!({"error_code":9})], "xunleiVerification"),
+        (vec![json!({"error_code":"9"})], "xunleiVerification"),
+        (vec![json!({"error_code":4126})], "xunleiGrantRejected"),
+        (
+            vec![json!({"error_code":"4126","error":"invalid_grant"})],
+            "xunleiGrantRejected",
+        ),
+        (
+            vec![json!({"error":"device_mismatch"})],
+            "xunleiDeviceRejected",
+        ),
         (vec![grant(), json!({"id":"other"})], "xunleiWrongAccount"),
         (
             vec![grant(), json!({"error_code":16})],
@@ -990,4 +1002,293 @@ fn auth_logs_preserve_provider_codes_and_classify_without_echoing_credentials() 
         ),
         "xunlei auth failed stage=refresh http=400 error_code=none error=unknown reason=unknown"
     );
+}
+
+#[test]
+fn refresh_diagnostics_do_not_infer_device_mismatch_from_4126_or_echo_numeric_input() {
+    let rejected = json!({"error_code":"4126","error":"invalid_grant"});
+    assert_eq!(
+        api::auth_diagnostic("refresh", 400, &rejected),
+        "xunlei auth failed stage=refresh http=400 error_code=4126 error=invalid_grant reason=invalid_grant"
+    );
+    for field in ["code", "error", "error_code"] {
+        let data = json!({(field): 987654});
+        assert_eq!(
+            api::auth_diagnostic("refresh", 400, &data),
+            "xunlei auth failed stage=refresh http=400 error_code=none error=unknown reason=unknown"
+        );
+    }
+}
+
+#[tokio::test]
+async fn web_login_verifies_access_and_refresh_persists_device_id_and_renews_after_restart() {
+    let mock = Mock::new(vec![
+        json!({"id":"web-account"}),
+        json!({"access_token":"new","refresh_token":"refresh","expires_in":3600}),
+        json!({"id":"web-account"}),
+        json!({"access_token":"new","refresh_token":"rotated","expires_in":7200}),
+        json!({"id":"web-account"}),
+    ])
+    .await;
+    let db = mock._dir.path().join("web_login.sqlite3");
+    let previous = crate::storage::initialize_xunlei(&db).unwrap();
+    assert!(previous.monitor_directory.is_empty());
+    let provider = login_provider(&mock, previous.clone());
+    let captured = download_manager_browser::CapturedCredentials {
+        access_token: "original".into(),
+        refresh_token: "refresh".into(),
+        client_id: "client".into(),
+        device_id: "web-device-id-0123456789abcdef01".into(),
+        captcha_token: Some("captcha".into()),
+        expires_in: Some(1800),
+    };
+    let mut candidate = super::web_login::candidate_from_captured(
+        &previous,
+        &captured,
+        crate::auth::now().unwrap(),
+    );
+    let success = provider
+        .login_web_session_with_client(&previous, &mut candidate, mock.session.api.clone())
+        .await
+        .unwrap();
+    assert!(success.access_token_verified);
+    assert_eq!(candidate.access_token, "new");
+    assert_eq!(candidate.refresh_token, "refresh");
+    assert_eq!(candidate.client_id, "client");
+    assert_eq!(candidate.device_id, "web-device-id-0123456789abcdef01");
+    assert!(candidate.local_device);
+    assert_eq!(candidate.account_id.as_deref(), Some("web-account"));
+    assert!(candidate.expires_at.unwrap() > crate::auth::now().unwrap() + 3500);
+
+    // Persist and simulate restart: initialize_xunlei must preserve the web-captured device_id.
+    crate::storage::save_xunlei(&db, &candidate).unwrap();
+    let mut reloaded = crate::storage::initialize_xunlei(&db).unwrap();
+    assert!(reloaded == candidate);
+
+    // Simulate expiry after restart and verify automatic background renewal.
+    reloaded.expires_at = Some(crate::auth::now().unwrap());
+    let mut settings = Settings {
+        general: crate::settings::GeneralSettings::default(),
+        baidu: crate::settings::BaiduSettings::default(),
+        xunlei: reloaded,
+    };
+    settings.general.download_directory = mock._dir.path().to_string_lossy().into();
+    let mut restarted = Xunlei::new(watch::channel(settings).0, Arc::default(), &db);
+    restarted.user_api = provider.user_api.clone();
+    restarted
+        .renew_if_due(|_| Ok(mock.session.api.clone()))
+        .await
+        .unwrap();
+    let after_restart = crate::storage::initialize_xunlei(&db).unwrap();
+    assert_eq!(after_restart.access_token, "new");
+    assert_eq!(after_restart.refresh_token, "rotated");
+    assert_eq!(after_restart.device_id, "web-device-id-0123456789abcdef01");
+    assert_eq!(after_restart.client_id, "client");
+    assert!(after_restart.expires_at.unwrap() > crate::auth::now().unwrap() + 7000);
+}
+
+#[tokio::test]
+async fn web_login_reports_4126_and_preserves_previous_session_when_refresh_fails() {
+    let mock = Mock::new(vec![
+        json!({"id":"account"}),
+        json!({"test_http_status":400,"error_code":4126,"error":"invalid_grant","error_description":"sensitive-value"}),
+    ])
+    .await;
+    let db = mock._dir.path().join("web_login_4126.sqlite3");
+    let previous = credentials();
+    crate::storage::save_xunlei(&db, &previous).unwrap();
+    let provider = login_provider(&mock, previous.clone());
+    let captured = download_manager_browser::CapturedCredentials {
+        access_token: "original".into(),
+        refresh_token: "refresh".into(),
+        client_id: "client".into(),
+        device_id: "web-device-id-0123456789abcdef01".into(),
+        captcha_token: None,
+        expires_in: Some(3600),
+    };
+    let mut candidate = super::web_login::candidate_from_captured(
+        &previous,
+        &captured,
+        crate::auth::now().unwrap(),
+    );
+    let Err(err) = provider
+        .login_web_session_with_client(&previous, &mut candidate, mock.session.api.clone())
+        .await
+    else {
+        panic!("expected 4126 refresh failure");
+    };
+    assert!(err.access_token_verified);
+    assert_eq!(err.error_key, "xunleiGrantRejected");
+    assert!(provider.latest(previous.auth_version).unwrap() == previous);
+    assert!(crate::storage::load_xunlei(&db).unwrap() == previous);
+}
+
+#[test]
+fn web_login_cli_options_parse_and_reject_invalid_flags() {
+    use super::web_login::{Mode, Options};
+    let default_db = Path::new("/data/download_manager.sqlite3");
+    let opts = Options::parse(&[], default_db).unwrap();
+    assert_eq!(opts.mode, Mode::Ensure);
+    assert_eq!(opts.database, default_db);
+    assert!(!opts.verify_second_refresh);
+
+    let args: Vec<String> = [
+        "login",
+        "--database",
+        "/tmp/test.sqlite3",
+        "--profile",
+        "/tmp/profile",
+        "--push-url",
+        "https://nas.example.test/download-manager",
+        "--verify-second-refresh",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let parsed = Options::parse(&args, default_db).unwrap();
+    assert_eq!(parsed.mode, Mode::Login);
+    assert_eq!(parsed.database, Path::new("/tmp/test.sqlite3"));
+    assert_eq!(parsed.profile.as_deref(), Some(Path::new("/tmp/profile")));
+    assert_eq!(
+        parsed.push_url.as_deref(),
+        Some("https://nas.example.test/download-manager")
+    );
+    assert!(parsed.verify_second_refresh);
+
+    assert!(Options::parse(&["--unknown".into()], default_db).is_err());
+    assert!(Options::parse(&["check".into(), "login".into()], default_db).is_err());
+    assert!(Options::parse(&["--database".into()], default_db).is_err());
+    assert!(
+        Options::parse(
+            &["--push-url".into(), "ftp://nas.example.test".into()],
+            default_db
+        )
+        .is_err()
+    );
+    assert!(
+        Options::parse(
+            &[
+                "--push-url".into(),
+                "https://nas.example.test/download_manager?foo=1".into(),
+            ],
+            default_db,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn web_login_push_authenticates_with_subpath_origin_and_logs_out() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let server_recorded = recorded.clone();
+    let reject_handoff = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_reject = reject_handoff.clone();
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected_total = None;
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + len);
+                }
+                if expected_total.is_some_and(|total| raw.len() >= total) {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            server_recorded.lock().unwrap().push(text.clone());
+            let first = text.lines().next().unwrap_or("");
+            let response = if first.starts_with("POST /download_manager/api/v1/auth/login ") {
+                "HTTP/1.1 204 No Content\r\nSet-Cookie: download_manager_access_test=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; Path=/download_manager/; HttpOnly; SameSite=Strict\r\nSet-Cookie: download_manager_refresh_test=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210; Path=/download_manager/api/v1/auth; HttpOnly; SameSite=Strict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            } else if first.starts_with("POST /download_manager/api/v1/xunlei/web-login ") {
+                if server_reject.load(std::sync::atomic::Ordering::Relaxed) {
+                    let body = r#"{"error":"xunleiGrantRejected"}"#;
+                    format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"auto_refresh":true,"expires_at":1900000000}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+            } else if first.starts_with("POST /download_manager/api/v1/auth/logout ") {
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let captured = download_manager_browser::CapturedCredentials {
+        access_token: "web-access-1".into(),
+        refresh_token: "web-refresh-1".into(),
+        client_id: "web-client-1".into(),
+        device_id: "web-device-1".into(),
+        captcha_token: Some("web-captcha-1".into()),
+        expires_in: Some(7200),
+    };
+    let base = format!("http://{addr}/download_manager/");
+    let outcome =
+        super::web_login::push_with_credentials(&base, "admin", "password123456", &captured)
+            .await
+            .unwrap();
+    assert!(outcome.auto_refresh);
+    assert_eq!(outcome.expires_at, 1_900_000_000);
+
+    {
+        let log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        let expected_origin = format!("origin: http://{addr}");
+        for req in log.iter() {
+            assert!(req.to_ascii_lowercase().contains(&expected_origin));
+        }
+        assert!(log[1].contains("POST /download_manager/api/v1/xunlei/web-login "));
+        assert!(
+            log[1]
+                .to_ascii_lowercase()
+                .contains("cookie: download_manager_access_test=")
+        );
+        assert!(log[1].contains("\"device_id\":\"web-device-1\""));
+        assert!(log[2].contains("POST /download_manager/api/v1/auth/logout "));
+    }
+
+    reject_handoff.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = super::web_login::push_with_credentials(&base, "admin", "password123456", &captured)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("error_class=xunleiGrantRejected"));
+    assert_eq!(recorded.lock().unwrap().len(), 6);
+    assert!(recorded.lock().unwrap()[5].contains("POST /download_manager/api/v1/auth/logout "));
+    server.abort();
 }

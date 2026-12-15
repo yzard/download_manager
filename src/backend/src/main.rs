@@ -763,6 +763,79 @@ async fn logout_baidu(
     .map_err(save_error)?
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XunleiWebLoginInput {
+    #[serde(default)]
+    access_token: String,
+    refresh_token: String,
+    client_id: String,
+    device_id: String,
+    #[serde(default)]
+    captcha_token: String,
+}
+
+async fn web_login_xunlei(
+    State(state): State<AppState>,
+    session: Session,
+    Json(input): Json<XunleiWebLoginInput>,
+) -> Result<Json<XunleiView>, AppError> {
+    let previous = state.settings.borrow().xunlei.clone();
+    let mut settings = previous.clone();
+    let captcha = (!input.captcha_token.trim().is_empty()).then_some(input.captcha_token.as_str());
+    settings.apply_web_login(
+        &input.access_token,
+        &input.refresh_token,
+        &input.client_id,
+        &input.device_id,
+        captcha,
+        None,
+    );
+    if settings.refresh_token.is_empty() {
+        return Err(AppError(StatusCode::BAD_REQUEST, "invalidXunleiTokens"));
+    }
+    settings
+        .validate_credentials()
+        .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
+    let verified = state
+        .xunlei
+        .login_web_session(&previous, &mut settings)
+        .await
+        .map_err(|failure| {
+            eprintln!(
+                "xunlei web-login failed: access_token_verified={} refresh_verified=false error_class={}",
+                failure.access_token_verified, failure.error_key
+            );
+            let status = match failure.error_key {
+                "downloadChanged" => StatusCode::CONFLICT,
+                "invalidXunleiTokens" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            AppError(status, failure.error_key)
+        })?;
+    let guard = state.save_lock.clone().lock_owned().await;
+    session.require_active().await?;
+    if state.settings.borrow().xunlei != previous {
+        return Err(AppError(StatusCode::CONFLICT, "downloadChanged"));
+    }
+    let view = xunlei_view(&settings, verified.membership);
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        storage::save_xunlei(Path::new(DATABASE), &settings).map_err(save_error)?;
+        state
+            .settings
+            .send_modify(|current| current.xunlei = settings);
+        Ok::<_, AppError>(())
+    })
+    .await
+    .map_err(save_error)??;
+    eprintln!(
+        "xunlei web-login succeeded: access_token_verified={} refresh_verified=true member_active={}",
+        verified.access_token_verified, verified.membership.active
+    );
+    Ok(Json(view))
+}
+
 async fn save_xunlei_settings(
     State(state): State<AppState>,
     session: Session,
@@ -936,6 +1009,7 @@ fn app(state: AppState, web_access: web_access::AllowedHosts) -> Router {
         .route("/api/v1/baidu/status", post(status))
         .route("/api/v1/xunlei/settings", post(xunlei_settings))
         .route("/api/v1/xunlei/save-settings", post(save_xunlei_settings))
+        .route("/api/v1/xunlei/web-login", post(web_login_xunlei))
         .route("/api/v1/baidu/logout", post(logout_baidu))
         .route("/api/v1/xunlei/logout", post(logout_xunlei))
         .route("/api/v1/baidu/settings", post(baidu_settings))
@@ -980,9 +1054,12 @@ async fn main() -> io::Result<()> {
         [] => {}
         [command] if command == "import-baidu" => return import_baidu(),
         [command] if command == "setup-code" => return setup_code(),
+        [command, rest @ ..] if command == "xunlei-web-login" => {
+            return worker::xunlei::web_login::run(rest, Path::new(DATABASE)).await;
+        }
         _ => {
             return Err(io::Error::other(
-                "Usage: download_manager [import-baidu | setup-code]",
+                "Usage: download_manager [import-baidu | setup-code | xunlei-web-login ...]",
             ));
         }
     }

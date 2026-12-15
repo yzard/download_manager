@@ -1,0 +1,811 @@
+//! Browser automation and CDP session capture for the official Xunlei web login.
+//!
+//! Credentials captured from the user's own official web session are kept strictly
+//! in memory and redacted from all Debug output and logs.
+use base64::Engine;
+use chromiumoxide::{
+    browser::{Browser, BrowserConfig},
+    cdp::browser_protocol::network::{
+        EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams,
+        RequestId,
+    },
+    page::Page,
+};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    env, fmt,
+    fs::{DirBuilder, File},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::{Instant, sleep, timeout};
+use url::Url;
+
+pub const SITE: &str = "https://pan.xunlei.com/";
+const LOGIN_SELECTOR: &str = ".login-page .login-wrap, .login-web iframe";
+const DRIVE_SELECTOR: &str = ".files-wrapper, .files-list, .pan-wrapper-content";
+const ACCOUNT_SELECTOR: &str = ".aside .user-info, .aside-inner .user-info, .user-info .avatar";
+const MAX_FIELD_LEN: usize = 4096;
+const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(600);
+const HEADLESS_TIMEOUT: Duration = Duration::from_secs(45);
+const NETWORK_HEADER_GRACE: Duration = Duration::from_secs(3);
+
+pub type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    LoginRequired,
+    DriveVisible,
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CapturedCredentials {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub client_id: String,
+    pub device_id: String,
+    pub captcha_token: Option<String>,
+    pub expires_in: Option<i64>,
+}
+
+// Never expose captured tokens or identifiers in debug formatting.
+impl fmt::Debug for CapturedCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapturedCredentials")
+            .field("has_access_token", &!self.access_token.is_empty())
+            .field("has_refresh_token", &!self.refresh_token.is_empty())
+            .field("has_client_id", &!self.client_id.is_empty())
+            .field("has_device_id", &!self.device_id.is_empty())
+            .field("has_captcha_token", &self.captcha_token.is_some())
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
+impl CapturedCredentials {
+    pub fn validate(&self) -> Result<()> {
+        for field in [
+            &self.access_token,
+            &self.refresh_token,
+            &self.client_id,
+            &self.device_id,
+        ] {
+            if !valid_token(field) {
+                return Err("捕获的迅雷网页会话凭据不完整或格式无效");
+            }
+        }
+        if let Some(captcha) = &self.captcha_token
+            && !valid_token(captcha)
+        {
+            return Err("捕获的迅雷验证码令牌格式无效");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CaptureOutcome {
+    pub state: State,
+    pub credentials: Option<CapturedCredentials>,
+}
+
+pub struct Profile {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Profile {
+    pub fn open(home: &Path) -> Result<Self> {
+        if !home.is_absolute() {
+            return Err("HOME 必须为绝对路径");
+        }
+        Self::open_at(home.join(".download-manager-xunlei"))
+    }
+
+    pub fn open_at(path: PathBuf) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err("专用浏览器目录必须为绝对路径");
+        }
+        if let Err(err) = DirBuilder::new().mode(0o700).create(&path)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err("无法创建专用浏览器目录");
+        }
+        use rustix::fs::{Mode, OFlags, open};
+        let lock = File::from(
+            open(
+                &path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| "无法打开专用目录")?,
+        );
+        let meta = lock.metadata().map_err(|_| "无法检查专用目录")?;
+        if meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.permissions().mode() & 0o077 != 0
+        {
+            return Err("专用目录必须属于当前用户且仅本人可访问");
+        }
+        lock.try_lock()
+            .map_err(|_| "浏览器正在使用专用目录，请稍后重试")?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub fn chrome() -> Result<PathBuf> {
+    [
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+    .ok_or("未找到 Chrome 或 Chromium")
+}
+
+fn valid_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_FIELD_LEN && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn clean_token(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    valid_token(trimmed).then(|| trimmed.to_owned())
+}
+
+fn strip_bearer(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let token = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .unwrap_or(trimmed);
+    clean_token(Some(token))
+}
+
+pub fn normalize_device_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('.') && trimmed.len() > 32 {
+        let mut parts = trimmed.split('.');
+        let _prefix = parts.next();
+        if let Some(segment) = parts.next() {
+            let truncated: String = segment.chars().take(32).collect();
+            if valid_token(&truncated) {
+                return Some(truncated);
+            }
+        }
+    }
+    clean_token(Some(trimmed))
+}
+
+fn is_xunlei_api_host(host: &str) -> bool {
+    matches!(
+        host,
+        "pan.xunlei.com"
+            | "api-pan.xunlei.com"
+            | "xluser-ssl.xunlei.com"
+            | "xluser2-ssl.xunlei.com"
+            | "xluser3-ssl.xunlei.com"
+    )
+}
+
+fn allowed_api_url(raw: &str, test_origin: Option<&str>) -> Option<Url> {
+    let parsed = Url::parse(raw).ok()?;
+    if let Some(origin) = test_origin {
+        let allowed = Url::parse(origin).ok()?;
+        if parsed.origin() == allowed.origin() {
+            return Some(parsed);
+        }
+        return None;
+    }
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    is_xunlei_api_host(host).then_some(parsed)
+}
+
+#[derive(Clone, Copy)]
+enum AuthEndpoint {
+    Token,
+    Captcha,
+}
+
+fn classify_endpoint(url: &Url) -> Option<AuthEndpoint> {
+    let path = url.path();
+    if path.ends_with("/v1/auth/signin/token") || path.ends_with("/v1/auth/token") {
+        Some(AuthEndpoint::Token)
+    } else if path.ends_with("/v1/shield/captcha/init") {
+        Some(AuthEndpoint::Captcha)
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct CaptureBuffer {
+    auth_access_token: Option<String>,
+    auth_refresh_token: Option<String>,
+    auth_expires_in: Option<i64>,
+    header_access_token: Option<String>,
+    network_client_id: Option<String>,
+    body_client_id: Option<String>,
+    network_device_id: Option<String>,
+    network_captcha_token: Option<String>,
+    storage_client_id: Option<String>,
+    storage_access_token: Option<String>,
+    storage_refresh_token: Option<String>,
+    storage_expires_in: Option<i64>,
+    storage_device_id: Option<String>,
+    storage_captcha_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StorageSnapshot {
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    expires_in: Option<i64>,
+    #[serde(default)]
+    raw_device_id: String,
+    #[serde(default)]
+    captcha_token: String,
+}
+
+impl CaptureBuffer {
+    fn record_request_headers(&mut self, headers: &Value) {
+        let Some(map) = headers.as_object() else {
+            return;
+        };
+        for (name, value) in map {
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("x-client-id") {
+                if let Some(id) = clean_token(Some(text)) {
+                    self.network_client_id = Some(id);
+                }
+            } else if name.eq_ignore_ascii_case("x-device-id") {
+                if let Some(id) = clean_token(Some(text)) {
+                    self.network_device_id = Some(id);
+                }
+            } else if name.eq_ignore_ascii_case("x-captcha-token") {
+                if let Some(token) = clean_token(Some(text)) {
+                    self.network_captcha_token = Some(token);
+                }
+            } else if name.eq_ignore_ascii_case("authorization")
+                && let Some(token) = strip_bearer(text)
+            {
+                self.header_access_token = Some(token);
+            }
+        }
+    }
+
+    fn record_request_body(&mut self, body: &str) {
+        let Ok(data) = serde_json::from_str::<Value>(body) else {
+            return;
+        };
+        if let Some(id) = clean_token(data["client_id"].as_str()) {
+            self.body_client_id = Some(id);
+        }
+    }
+
+    fn record_token_response(&mut self, data: &Value) {
+        if let Some(token) = clean_token(data["access_token"].as_str()) {
+            self.auth_access_token = Some(token);
+        }
+        if let Some(token) = clean_token(data["refresh_token"].as_str()) {
+            self.auth_refresh_token = Some(token);
+        }
+        if let Some(expires_in) = data["expires_in"].as_i64().filter(|&n| n > 0) {
+            self.auth_expires_in = Some(expires_in);
+        }
+    }
+
+    fn record_captcha_response(&mut self, data: &Value) {
+        let blocked = ["url", "error_url"]
+            .iter()
+            .any(|key| !data[*key].is_null() && data[*key] != "");
+        if blocked {
+            return;
+        }
+        if let Some(token) = clean_token(data["captcha_token"].as_str()) {
+            self.network_captcha_token = Some(token);
+        }
+    }
+
+    fn record_storage(&mut self, snapshot: StorageSnapshot) {
+        if let Some(id) = clean_token(Some(&snapshot.client_id)) {
+            self.storage_client_id = Some(id);
+        }
+        if let Some(token) = clean_token(Some(&snapshot.access_token)) {
+            self.storage_access_token = Some(token);
+        }
+        if let Some(token) = clean_token(Some(&snapshot.refresh_token)) {
+            self.storage_refresh_token = Some(token);
+        }
+        if let Some(expires_in) = snapshot.expires_in.filter(|&n| n > 0) {
+            self.storage_expires_in = Some(expires_in);
+        }
+        if let Some(id) = normalize_device_id(&snapshot.raw_device_id) {
+            self.storage_device_id = Some(id);
+        }
+        if let Some(token) = clean_token(Some(&snapshot.captcha_token)) {
+            self.storage_captcha_token = Some(token);
+        }
+    }
+
+    fn has_network_device_id(&self) -> bool {
+        self.network_device_id.is_some()
+    }
+
+    fn build(&self) -> Option<CapturedCredentials> {
+        let access_token = self
+            .auth_access_token
+            .clone()
+            .or_else(|| self.storage_access_token.clone())
+            .or_else(|| self.header_access_token.clone())?;
+        let refresh_token = self
+            .auth_refresh_token
+            .clone()
+            .or_else(|| self.storage_refresh_token.clone())?;
+        let client_id = self
+            .network_client_id
+            .clone()
+            .or_else(|| self.storage_client_id.clone())
+            .or_else(|| self.body_client_id.clone())?;
+        let device_id = self
+            .network_device_id
+            .clone()
+            .or_else(|| self.storage_device_id.clone())?;
+        let captcha_token = self
+            .network_captcha_token
+            .clone()
+            .or_else(|| self.storage_captcha_token.clone());
+        let expires_in = self.auth_expires_in.or(self.storage_expires_in);
+        let credentials = CapturedCredentials {
+            access_token,
+            refresh_token,
+            client_id,
+            device_id,
+            captcha_token,
+            expires_in,
+        };
+        credentials.validate().ok().map(|()| credentials)
+    }
+}
+
+fn state_expression(origin: &str) -> String {
+    format!(
+        r#"(() => {{
+      if (location.origin !== '{origin}') return 0;
+      const visible = s => Array.from(document.querySelectorAll(s)).some(e =>
+        e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden');
+      return visible('{LOGIN_SELECTOR}') ? 1 : (visible('{DRIVE_SELECTOR}') && visible('{ACCOUNT_SELECTOR}') ? 2 : 0);
+    }})()"#
+    )
+}
+
+fn storage_expression(origin: &str) -> String {
+    format!(
+        r#"(() => {{
+      if (location.origin !== '{origin}') return null;
+      let best = null;
+      for (let i = 0; i < localStorage.length; i++) {{
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith('credentials_')) continue;
+        const cid = k.slice('credentials_'.length);
+        if (!cid) continue;
+        try {{
+          const v = JSON.parse(localStorage.getItem(k) || 'null');
+          if (!v || typeof v !== 'object') continue;
+          const at = typeof v.access_token === 'string' ? v.access_token : '';
+          const rt = typeof v.refresh_token === 'string' ? v.refresh_token : '';
+          const exp = typeof v.expires_in === 'number' && Number.isFinite(v.expires_in) ? Math.trunc(v.expires_in) : null;
+          if (!at && !rt) continue;
+          if (!best || (rt && !best.refresh_token) || (at && rt && !(best.access_token && best.refresh_token))) {{
+            best = {{ client_id: cid, access_token: at, refresh_token: rt, expires_in: exp }};
+          }}
+        }} catch {{}}
+      }}
+      const rawDev = localStorage.getItem('deviceid') || '';
+      let captcha = '';
+      if (best) {{
+        for (let i = 0; i < localStorage.length; i++) {{
+          const k = localStorage.key(i);
+          if (!k || !k.startsWith('captcha_' + best.client_id + '.')) continue;
+          try {{
+            const parsed = JSON.parse(localStorage.getItem(k) || 'null');
+            if (parsed && typeof parsed.token === 'string' && parsed.token) {{
+              captcha = parsed.token;
+              break;
+            }}
+          }} catch {{}}
+        }}
+      }}
+      return {{
+        client_id: best ? best.client_id : '',
+        access_token: best ? best.access_token : '',
+        refresh_token: best ? best.refresh_token : '',
+        expires_in: best ? best.expires_in : null,
+        raw_device_id: rawDev,
+        captcha_token: captcha,
+      }};
+    }})()"#
+    )
+}
+
+async fn attach_network_capture(
+    page: &Page,
+    buffer: Arc<Mutex<CaptureBuffer>>,
+    test_origin: Option<String>,
+) -> Result<Vec<tokio::task::JoinHandle<()>>> {
+    let pending: Arc<Mutex<HashMap<RequestId, AuthEndpoint>>> = Arc::default();
+
+    let mut req_events = page
+        .event_listener::<EventRequestWillBeSent>()
+        .await
+        .map_err(|_| "无法监听浏览器网络请求")?;
+    let req_buf = buffer.clone();
+    let req_origin = test_origin.clone();
+    let req_task = tokio::spawn(async move {
+        while let Some(event) = req_events.next().await {
+            let Some(url) = allowed_api_url(&event.request.url, req_origin.as_deref()) else {
+                continue;
+            };
+            let mut guard = req_buf.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record_request_headers(event.request.headers.inner());
+            if matches!(classify_endpoint(&url), Some(AuthEndpoint::Token))
+                && let Some(entries) = &event.request.post_data_entries
+            {
+                let mut raw = Vec::new();
+                for entry in entries {
+                    if let Some(bytes) = &entry.bytes
+                        && let Ok(decoded) = base64::engine::general_purpose::STANDARD
+                            .decode(AsRef::<[u8]>::as_ref(bytes))
+                    {
+                        raw.extend_from_slice(&decoded);
+                    }
+                }
+                if let Ok(body) = std::str::from_utf8(&raw) {
+                    guard.record_request_body(body);
+                }
+            }
+        }
+    });
+
+    let mut resp_events = page
+        .event_listener::<EventResponseReceived>()
+        .await
+        .map_err(|_| "无法监听浏览器网络响应")?;
+    let resp_pending = pending.clone();
+    let resp_origin = test_origin.clone();
+    let resp_task = tokio::spawn(async move {
+        while let Some(event) = resp_events.next().await {
+            if !(200..=299).contains(&event.response.status) {
+                continue;
+            }
+            let Some(url) = allowed_api_url(&event.response.url, resp_origin.as_deref()) else {
+                continue;
+            };
+            if let Some(endpoint) = classify_endpoint(&url) {
+                let mut guard = resp_pending.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(event.request_id.clone(), endpoint);
+            }
+        }
+    });
+
+    let mut done_events = page
+        .event_listener::<EventLoadingFinished>()
+        .await
+        .map_err(|_| "无法监听浏览器响应完成事件")?;
+    let done_page = page.clone();
+    let done_buf = buffer;
+    let done_pending = pending;
+    let done_task = tokio::spawn(async move {
+        while let Some(event) = done_events.next().await {
+            let endpoint = {
+                let mut guard = done_pending.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&event.request_id)
+            };
+            let Some(endpoint) = endpoint else {
+                continue;
+            };
+            let Ok(Ok(body)) = timeout(
+                Duration::from_secs(5),
+                done_page.execute(GetResponseBodyParams::new(event.request_id.clone())),
+            )
+            .await
+            else {
+                continue;
+            };
+            let bytes = if body.result.base64_encoded {
+                match base64::engine::general_purpose::STANDARD.decode(&body.result.body) {
+                    Ok(decoded) => decoded,
+                    Err(_) => continue,
+                }
+            } else {
+                body.result.body.into_bytes()
+            };
+            let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let mut guard = done_buf.lock().unwrap_or_else(|e| e.into_inner());
+            match endpoint {
+                AuthEndpoint::Token => guard.record_token_response(&data),
+                AuthEndpoint::Captcha => guard.record_captcha_response(&data),
+            }
+        }
+    });
+
+    Ok(vec![req_task, resp_task, done_task])
+}
+
+async fn read_storage(page: &Page, storage_expr: &str, buffer: &Arc<Mutex<CaptureBuffer>>) {
+    if let Ok(Ok(eval)) = timeout(
+        Duration::from_secs(6),
+        page.evaluate_expression(storage_expr),
+    )
+    .await
+        && let Ok(Some(snapshot)) = eval.into_value::<Option<StorageSnapshot>>()
+    {
+        let mut guard = buffer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_storage(snapshot);
+    }
+}
+
+async fn poll_state(page: &Page, state_expr: &str) -> Result<u8> {
+    match timeout(
+        Duration::from_secs(12),
+        page.evaluate_expression(state_expr),
+    )
+    .await
+    .map_err(|_| "读取页面状态超时")?
+    {
+        Ok(value) => Ok(value.into_value::<u8>().unwrap_or(0)),
+        Err(_) => Ok(0),
+    }
+}
+
+async fn observe(
+    browser: &Browser,
+    url: &str,
+    capture_credentials: bool,
+    interactive: bool,
+) -> Result<CaptureOutcome> {
+    let page = timeout(Duration::from_secs(10), browser.new_page("about:blank"))
+        .await
+        .map_err(|_| "创建标签页超时")?
+        .map_err(|_| "无法打开页面")?;
+    let origin = url.trim_end_matches('/');
+    let test_origin = if origin == SITE.trim_end_matches('/') {
+        None
+    } else {
+        Some(origin.to_owned())
+    };
+    let buffer = Arc::new(Mutex::new(CaptureBuffer::default()));
+    let tasks = if capture_credentials {
+        attach_network_capture(&page, buffer.clone(), test_origin).await?
+    } else {
+        Vec::new()
+    };
+
+    let nav_result = page
+        .evaluate_expression(format!("location.assign('{url}')"))
+        .await
+        .map_err(|_| "页面导航失败");
+    if let Err(err) = nav_result {
+        for task in tasks {
+            task.abort();
+        }
+        return Err(err);
+    }
+
+    let state_expr = state_expression(origin);
+    let storage_expr = storage_expression(origin);
+    let max_polls: usize = if interactive { 1200 } else { 40 };
+    let mut last = 0u8;
+    let mut drive_since: Option<Instant> = None;
+
+    let outcome = loop {
+        for _ in 0..max_polls {
+            sleep(Duration::from_millis(500)).await;
+            let value = poll_state(&page, &state_expr).await?;
+            if value == 1 && last == 1 && !interactive {
+                break;
+            }
+            if value == 2 && last == 2 {
+                if !capture_credentials {
+                    for task in tasks {
+                        task.abort();
+                    }
+                    return Ok(CaptureOutcome {
+                        state: State::DriveVisible,
+                        credentials: None,
+                    });
+                }
+                let first_seen = *drive_since.get_or_insert_with(Instant::now);
+                read_storage(&page, &storage_expr, &buffer).await;
+                let (built, has_net_device) = {
+                    let guard = buffer.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.build(), guard.has_network_device_id())
+                };
+                if let Some(credentials) = built
+                    && (has_net_device || first_seen.elapsed() >= NETWORK_HEADER_GRACE)
+                {
+                    for task in tasks {
+                        task.abort();
+                    }
+                    return Ok(CaptureOutcome {
+                        state: State::DriveVisible,
+                        credentials: Some(credentials),
+                    });
+                }
+                if !interactive && first_seen.elapsed() >= Duration::from_secs(10) {
+                    let credentials = buffer.lock().unwrap_or_else(|e| e.into_inner()).build();
+                    for task in tasks {
+                        task.abort();
+                    }
+                    return Ok(CaptureOutcome {
+                        state: State::DriveVisible,
+                        credentials,
+                    });
+                }
+            } else {
+                drive_since = None;
+            }
+            last = value;
+        }
+        break if last == 1 {
+            CaptureOutcome {
+                state: State::LoginRequired,
+                credentials: None,
+            }
+        } else if drive_since.is_some() {
+            let credentials = buffer.lock().unwrap_or_else(|e| e.into_inner()).build();
+            CaptureOutcome {
+                state: State::DriveVisible,
+                credentials,
+            }
+        } else {
+            CaptureOutcome {
+                state: State::Unknown,
+                credentials: None,
+            }
+        };
+    };
+
+    for task in tasks {
+        task.abort();
+    }
+    Ok(outcome)
+}
+
+async fn run_browser(
+    exe: &Path,
+    profile: &Profile,
+    url: &str,
+    headless: bool,
+    capture_credentials: bool,
+    interactive: bool,
+) -> Result<CaptureOutcome> {
+    if !headless
+        && cfg!(target_os = "linux")
+        && env::var_os("DISPLAY").is_none()
+        && env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        return Err("交互式网页登录需要图形桌面环境");
+    }
+    let mut builder = BrowserConfig::builder()
+        .chrome_executable(exe)
+        .user_data_dir(profile.path())
+        .disable_default_args()
+        .args([
+            "no-first-run",
+            "no-default-browser-check",
+            "disable-background-networking",
+            "disable-sync",
+            "disable-background-mode",
+            "disable-extensions",
+        ])
+        .respect_https_errors()
+        .port(0);
+    builder = if headless {
+        builder.new_headless_mode()
+    } else {
+        builder.with_head()
+    };
+    let config = builder.build().map_err(|_| "浏览器配置错误")?;
+    let (mut browser, mut handler) = Browser::launch(config).await.map_err(|_| {
+        if headless {
+            "无法启动无头浏览器，请检查沙箱和配置目录是否可用"
+        } else {
+            "无法启动 Chrome 浏览器"
+        }
+    })?;
+    let mut pump = tokio::spawn(async move { while let Some(Ok(_)) = handler.next().await {} });
+    let total_timeout = if interactive {
+        INTERACTIVE_TIMEOUT
+    } else {
+        HEADLESS_TIMEOUT
+    };
+    let result = tokio::select! {
+        res = timeout(total_timeout, observe(&browser, url, capture_credentials, interactive)) => {
+            res.unwrap_or(Err(if interactive { "等待网页登录超时" } else { "页面检查超时" }))
+        }
+        _ = &mut pump => Err("浏览器控制连接已断开"),
+        _ = tokio::signal::ctrl_c() => Err("已取消操作"),
+    };
+    let shutdown = timeout(Duration::from_secs(6), async {
+        let _ = browser.close().await;
+        browser.wait().await
+    })
+    .await;
+    if !matches!(shutdown, Ok(Ok(_))) {
+        let _ = browser.kill().await;
+        let _ = browser.wait().await;
+    }
+    pump.abort();
+    result
+}
+
+/// Check page layout state in headless Chrome without reading credentials.
+pub async fn check(exe: &Path, profile: &Profile, url: &str) -> Result<State> {
+    Ok(run_browser(exe, profile, url, true, false, false)
+        .await?
+        .state)
+}
+
+/// Inspect an existing Chrome profile in headless mode and capture web-session credentials via CDP.
+pub async fn capture_headless(exe: &Path, profile: &Profile, url: &str) -> Result<CaptureOutcome> {
+    run_browser(exe, profile, url, true, true, false).await
+}
+
+/// Open visible Chrome with CDP attached so the user can complete official Xunlei login directly.
+/// If the user closes Chrome right after login completes, falls back to one headless CDP capture pass.
+pub async fn login_and_capture(exe: &Path, profile: &Profile, url: &str) -> Result<CaptureOutcome> {
+    eprintln!(
+        "请在打开的迅雷官方网页中完成登录（包括手机号和短信验证码）。切勿将验证码或令牌粘贴到聊天或日志中；云盘加载完成后程序将自动捕获会话并关闭窗口。"
+    );
+    match run_browser(exe, profile, url, false, true, true).await {
+        Ok(outcome) if outcome.credentials.is_some() => Ok(outcome),
+        Ok(_) | Err("浏览器控制连接已断开") => capture_headless(exe, profile, url).await,
+        Err(err) => Err(err),
+    }
+}
+
+/// Ensure a valid official Xunlei web session and capture its credentials via CDP.
+/// Checks headless first; opens visible Chrome only when login is required or credentials are absent.
+pub async fn ensure_and_capture(
+    exe: &Path,
+    profile: &Profile,
+    url: &str,
+) -> Result<CaptureOutcome> {
+    let first = capture_headless(exe, profile, url).await?;
+    if first.state == State::DriveVisible && first.credentials.is_some() {
+        return Ok(first);
+    }
+    if first.state == State::Unknown {
+        return Ok(first);
+    }
+    login_and_capture(exe, profile, url).await
+}

@@ -286,7 +286,29 @@ impl XunleiSettings {
         self.auth_version = old.auth_version.wrapping_add(u64::from(changed));
     }
 
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub fn apply_web_login(
+        &mut self,
+        access_token: &str,
+        refresh_token: &str,
+        client_id: &str,
+        device_id: &str,
+        captcha_token: Option<&str>,
+        expires_at: Option<i64>,
+    ) {
+        let access = access_token.trim();
+        self.access_token = access.strip_prefix("Bearer ").unwrap_or(access).to_owned();
+        self.refresh_token = refresh_token.trim().to_owned();
+        self.client_id = client_id.trim().to_owned();
+        self.device_id = device_id.trim().to_owned();
+        self.local_device = true;
+        self.captcha_token = captcha_token
+            .map(|token| token.trim().to_owned())
+            .unwrap_or_default();
+        self.expires_at = expires_at;
+        self.auth_version = self.auth_version.wrapping_add(1);
+    }
+
+    pub fn validate_credentials(&self) -> Result<(), &'static str> {
         if [
             &self.access_token,
             &self.refresh_token,
@@ -302,6 +324,11 @@ impl XunleiSettings {
         {
             return Err("invalidXunleiTokens");
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_credentials()?;
         if !(1..=16).contains(&self.workers()) {
             return Err("invalidXunleiWorkers");
         }

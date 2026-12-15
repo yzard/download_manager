@@ -5,5 +5,8 @@
 !src/backend/schema.sql
 !src/backend/migrations/**
 !src/backend/src/**
+!src/browser/Cargo.lock
+!src/browser/Cargo.toml
+!src/browser/src/**
 !src/frontend/**
 !LICENSE

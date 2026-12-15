@@ -96,8 +96,8 @@ pub(super) async fn read(request: RequestBuilder) -> Result<Value, ReadError> {
     } else {
         response.json::<Value>().await.unwrap_or(Value::Null)
     };
-    let code = data["error_code"].as_i64();
-    if code == Some(9) || data["error_code"] == "9" || data["error"] == "captcha_invalid" {
+    let code = auth_code(&data);
+    if code == Some(9) || data["error"] == "captcha_invalid" {
         return Err(ReadError::Captcha);
     }
     if status == 401 || matches!(code, Some(4122 | 4121 | 10 | 16)) {
@@ -116,19 +116,19 @@ pub(super) async fn decode(response: Response) -> io::Result<Value> {
     validate(response.json().await.map_err(|_| invalid())?)
 }
 
-// Never interpolate provider text, headers, URLs or credentials. Only numeric
-// business codes and known error names may cross the logging boundary.
+// Never log arbitrary numeric fields. They may contain verification codes.
+pub(super) fn auth_code(data: &Value) -> Option<u64> {
+    ["error_code", "code", "error"].iter().find_map(|key| {
+        let value = &data[*key];
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    })
+}
+
 pub(super) fn auth_diagnostic(stage: &'static str, http: u16, data: &Value) -> String {
-    let code = ["error_code", "code", "error"]
-        .iter()
-        .find_map(|key| {
-            let value = &data[*key];
-            value
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .or_else(|| value.as_str()?.parse::<i32>().ok())
-        })
-        .map_or_else(|| "none".to_owned(), |n| n.to_string());
+    let code = match auth_code(data) {
+        Some(n @ (9 | 10 | 16 | 4121 | 4122 | 4126)) => n.to_string(),
+        _ => "none".to_owned(),
+    };
     let error = match data["error"].as_str() {
         Some(
             name @ ("invalid_grant"

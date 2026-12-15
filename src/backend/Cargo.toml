@@ -6,6 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 argon2 = "0.5"
+download-manager-browser = { path = "../browser" }
 getrandom = "0.4"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }

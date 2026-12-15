@@ -4,6 +4,7 @@ pub use acceleration::Membership;
 mod login;
 mod recovery;
 mod transfer;
+pub mod web_login;
 
 use super::{Download, DownloadProvider, DownloadSession, FailureReason, RemoteFile, queue};
 use crate::settings::{Settings, XunleiSettings};

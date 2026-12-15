@@ -33,6 +33,18 @@ struct Grant {
     expires_in: i64,
 }
 
+#[derive(Clone, Copy)]
+pub struct WebLoginSuccess {
+    pub membership: Membership,
+    pub access_token_verified: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebLoginFailure {
+    pub access_token_verified: bool,
+    pub error_key: &'static str,
+}
+
 pub(super) fn login_required() -> io::Error {
     io::Error::other(FailureReason::LoginRequired)
 }
@@ -40,6 +52,7 @@ pub(super) fn login_required() -> io::Error {
 enum GrantError {
     Client,
     Rejected,
+    Device,
     Verification,
     Account,
     Lookup(io::Error),
@@ -57,7 +70,9 @@ impl GrantError {
         match data["error"].as_str() {
             Some("invalid_client" | "unauthorized_client") => Self::Client,
             Some("captcha_invalid" | "captcha_required") => Self::Verification,
-            _ if data["error_code"] == 9 => Self::Verification,
+            Some("invalid_device" | "device_mismatch") => Self::Device,
+            _ if api::auth_code(data) == Some(9) => Self::Verification,
+            _ if api::auth_code(data) == Some(4126) => Self::Rejected,
             Some("invalid_grant" | "invalid_token") => Self::Rejected,
             _ if matches!(status, 400 | 401 | 403) => Self::Rejected,
             _ => Self::Other(invalid()),
@@ -67,6 +82,7 @@ impl GrantError {
     fn message(&self) -> &'static str {
         match self {
             Self::Client => "xunleiClientRejected",
+            Self::Device => "xunleiDeviceRejected",
             Self::Rejected => "xunleiGrantRejected",
             Self::Verification => "xunleiVerification",
             Self::Account => "xunleiWrongAccount",
@@ -199,7 +215,7 @@ impl Xunlei {
             let c = &settings.xunlei;
             if c.account_id.is_none()
                 || c.refresh_token.is_empty()
-                || c.validate().is_err()
+                || c.validate_credentials().is_err()
                 || c.expires_at.is_some_and(|at| at > now + 60)
                 || self.cooldown(c.auth_version, now).is_some()
             {
@@ -295,6 +311,82 @@ impl Xunlei {
         Ok(membership)
     }
 
+    /// Verify credentials captured from the official Xunlei web login:
+    /// 1. Check whether the captured access_token is accepted by /user/me.
+    /// 2. Exchange the captured refresh_token via /auth/token with the captured client_id and device_id.
+    /// 3. Verify the rotated access_token via /user/me and bind/confirm the account ID.
+    pub async fn login_web_session(
+        &self,
+        previous: &XunleiSettings,
+        config: &mut XunleiSettings,
+    ) -> Result<WebLoginSuccess, WebLoginFailure> {
+        let client = api::client(config).map_err(|_| WebLoginFailure {
+            access_token_verified: false,
+            error_key: "invalidXunleiTokens",
+        })?;
+        self.login_web_session_with_client(previous, config, client)
+            .await
+    }
+
+    pub(super) async fn login_web_session_with_client(
+        &self,
+        previous: &XunleiSettings,
+        config: &mut XunleiSettings,
+        client: Client,
+    ) -> Result<WebLoginSuccess, WebLoginFailure> {
+        let _guard = self.renewal.lock().await;
+        if self.settings.borrow().xunlei != *previous {
+            return Err(WebLoginFailure {
+                access_token_verified: false,
+                error_key: "downloadChanged",
+            });
+        }
+        if config.refresh_token.is_empty() || config.validate_credentials().is_err() {
+            return Err(WebLoginFailure {
+                access_token_verified: false,
+                error_key: "invalidXunleiTokens",
+            });
+        }
+        let mut candidate = config.clone();
+        candidate.account_id = previous.account_id.clone();
+        candidate.auth_version = previous.auth_version.wrapping_add(1);
+        candidate.local_device = true;
+
+        let mut access_token_verified = false;
+        if !candidate.access_token.is_empty()
+            && let Ok(request) =
+                api::captcha(client.get(format!("{}/user/me", self.user_api)), &candidate)
+            && let Ok(me) = api::read(request.bearer_auth(&candidate.access_token)).await
+            && let Ok(account) = api::account(&me)
+        {
+            if candidate
+                .account_id
+                .as_ref()
+                .is_some_and(|expected| *expected != account)
+            {
+                eprintln!("xunlei auth failed stage=account reason=account_mismatch");
+                return Err(WebLoginFailure {
+                    access_token_verified: true,
+                    error_key: "xunleiWrongAccount",
+                });
+            }
+            access_token_verified = true;
+        }
+
+        let membership = self
+            .verify_grant(&mut candidate, client)
+            .await
+            .map_err(|err| WebLoginFailure {
+                access_token_verified,
+                error_key: err.message(),
+            })?;
+        *config = candidate;
+        Ok(WebLoginSuccess {
+            membership,
+            access_token_verified,
+        })
+    }
+
     async fn request_grant(
         &self,
         mut config: XunleiSettings,
@@ -371,7 +463,7 @@ impl Xunlei {
                 .checked_add(grant.expires_in)
                 .ok_or_else(invalid)?,
         );
-        config.validate().map_err(|_| invalid())?;
+        config.validate_credentials().map_err(|_| invalid())?;
         let request = api::captcha(client.get(format!("{}/user/me", self.user_api)), config)?
             .bearer_auth(&config.access_token);
         let me = api::read(request)
