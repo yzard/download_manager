@@ -104,7 +104,10 @@ impl<P: DownloadProvider> Queue<'_, P> {
         tokio::pin!(scan);
         let files = loop {
             tokio::select! {
-                result = &mut scan => break result?,
+                result = &mut scan => {
+                    self.status.write().await.record_login(result.as_ref().err());
+                    break result?;
+                },
                 request = requests.recv() => {
                     let request = request.ok_or_else(|| io::Error::other("Download queue closed"))?;
                     self.handle(request, None).await;

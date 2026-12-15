@@ -909,3 +909,8 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
     transition-duration: .01ms !important;
   }
 }
+
+.cloud-login { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin-block: var(--space-2); }
+.cloud-state { flex: 1 1 150px; font-size: var(--text-sm); color: var(--text-muted); }
+.cloud-state[data-state="connected"] { color: var(--success); }
+.cloud-state[data-state="rejected"] { color: var(--danger); }

@@ -114,7 +114,41 @@ async fn login(settings: &BaiduSettings) -> io::Result<bool> {
     Ok(true)
 }
 
+static LOGIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct Baidu;
+
+impl Baidu {
+    pub async fn login_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        LOGIN_LOCK.lock().await
+    }
+
+    pub fn clear_login() -> io::Result<()> {
+        clear_cache(Path::new(PCS_CONFIG), Path::new(LOGIN_HASH))
+    }
+}
+
+fn clear_cache(path: &Path, hash: &Path) -> io::Result<()> {
+    if hash.try_exists()? {
+        fs::remove_file(hash)?;
+    }
+    if path.try_exists()? {
+        let mut config: serde_json::Value = serde_json::from_slice(&fs::read(path)?)
+            .map_err(|_| io::Error::other("Invalid PCS configuration"))?;
+        let uid = config["baidu_active_uid"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("Missing PCS uid"))?;
+        if uid != 0 {
+            config["baidu_user_list"]
+                .as_array_mut()
+                .ok_or_else(|| io::Error::other("Missing PCS users"))?
+                .retain(|user| user["uid"].as_u64() != Some(uid));
+            config["baidu_active_uid"] = 0.into();
+            save_private(path, &serde_json::to_vec(&config)?)?;
+        }
+    }
+    Ok(())
+}
 
 pub struct BaiduSession {
     current: Settings,
@@ -138,8 +172,9 @@ impl DownloadProvider for Baidu {
     }
 
     async fn connect(&self, settings: &Settings) -> io::Result<Self::Session> {
+        let _guard = Self::login_guard().await;
         if !timeout(Duration::from_secs(60), login(&settings.baidu)).await?? {
-            return Err(io::Error::other("Baidu login failed"));
+            return Err(io::Error::other(FailureReason::LoginRequired));
         }
         Ok(BaiduSession {
             current: settings.clone(),

@@ -27,6 +27,11 @@ impl Default for BaiduSettings {
 }
 
 impl BaiduSettings {
+    pub fn logout(&mut self) {
+        self.bduss.clear();
+        self.stoken.clear();
+    }
+
     pub fn has_tokens(&self) -> bool {
         !self.bduss.trim().is_empty() && !self.stoken.trim().is_empty()
     }
@@ -205,6 +210,17 @@ pub struct XunleiSettings {
 }
 
 impl XunleiSettings {
+    pub fn logout(&mut self) {
+        self.auth_version = self.auth_version.wrapping_add(1);
+        self.access_token.clear();
+        self.refresh_token.clear();
+        self.device_id.clear();
+        self.client_id.clear();
+        self.captcha_token.clear();
+        self.account_id = None;
+        self.expires_at = None;
+    }
+
     pub fn workers(&self) -> u8 {
         self.workers.unwrap_or(8)
     }
@@ -248,7 +264,11 @@ impl XunleiSettings {
         } else {
             old.account_id.clone()
         };
-        self.expires_at = if new_identity { None } else { old.expires_at };
+        self.expires_at = if new_identity || self.refresh_token != old.refresh_token {
+            None
+        } else {
+            old.expires_at
+        };
         let changed = new_identity || self.refresh_token != old.refresh_token;
         self.auth_version = old.auth_version.wrapping_add(u64::from(changed));
     }

@@ -181,6 +181,8 @@ async fn one_shared_queue_pauses_resumes_and_reconciles_external_removals() {
     });
     wait_until(async || cloud.0.lock().unwrap().started == ["/a"]).await;
     wait_until(async || status.read().await.files()[0].progress.speed == 8).await;
+    assert_eq!(status.read().await.login_state, "connected");
+    assert!(status.read().await.checked_at.is_some());
     let rows = status.read().await.files();
     assert_eq!(rows[0].progress.downloaded, 0);
     assert_eq!(rows[1].progress.speed, 0);
@@ -209,7 +211,7 @@ async fn one_shared_queue_pauses_resumes_and_reconciles_external_removals() {
         state.list_fails = true;
         state.files.retain(|(path, _)| *path != "/a");
     }
-    sleep(Duration::from_millis(65)).await;
+    wait_until(async || status.read().await.login_state == "unknown").await;
     assert_eq!(status.read().await.files().len(), 2);
     assert_eq!(cloud.0.lock().unwrap().stopped, ["/a", "/c"]);
     cloud.0.lock().unwrap().list_fails = false;

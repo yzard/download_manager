@@ -778,3 +778,59 @@ async fn expired_link_resumes_only_matching_remote_at_saved_offset() {
         }
     }
 }
+
+#[tokio::test]
+async fn background_renewal_verifies_account_and_deduplicates_before_restart() {
+    let mock = Mock::new(vec![grant(), json!({"id":"account"})]).await;
+    let provider = login_provider(&mock, credentials());
+    let tick = || provider.renew_if_due(|_| Ok(mock.session.api.clone()));
+    let (a, b) = tokio::join!(tick(), tick());
+    a.unwrap();
+    b.unwrap();
+    let saved = crate::storage::load_xunlei(&mock._dir.path().join("login.sqlite3")).unwrap();
+    assert_eq!(saved.refresh_token, "rotated");
+    assert_eq!(saved.access_token, "new");
+    assert!(saved.expires_at.unwrap() > crate::auth::now().unwrap() + 3500);
+    let restarted = login_provider(&mock, saved);
+    restarted.renew_if_due(|_| panic!("not due")).await.unwrap();
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn failed_proactive_grant_backs_off_and_keeps_working_access() {
+    let mock = Mock::new(vec![json!({"error":"invalid_grant"}), page(vec![])]).await;
+    let mut config = credentials();
+    config.expires_at = Some(crate::auth::now().unwrap() + 45);
+    let provider = login_provider(&mock, config.clone());
+    let client = &mock.session.api;
+    assert!(provider.renew_if_due(|_| Ok(client.clone())).await.is_err());
+    assert_eq!(
+        provider.renewal_failure(0),
+        Some(FailureReason::LoginRequired)
+    );
+    assert_eq!(provider.renewal_failure(1), None);
+    provider
+        .renew_if_due(|_| panic!("in cooldown"))
+        .await
+        .unwrap();
+    provider
+        .get(client, client.get(&mock.session.files), 0)
+        .await
+        .unwrap();
+    assert!(provider.latest(0).unwrap() == config);
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+    config.logout();
+    let logged_out = login_provider(&mock, config.clone());
+    logged_out
+        .renew_if_due(|_| panic!("signed out"))
+        .await
+        .unwrap();
+    assert!(logged_out.latest(0).is_err());
+    assert!(config.account_id.is_none() && config.expires_at.is_none());
+    assert!(
+        config.access_token.is_empty()
+            && config.refresh_token.is_empty()
+            && config.captcha_token.is_empty()
+    );
+    assert_eq!(config.monitor_directory, "/");
+}

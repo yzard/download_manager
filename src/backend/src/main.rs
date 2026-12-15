@@ -525,6 +525,8 @@ fn save_error(error: impl std::fmt::Display) -> AppError {
 struct QueueStatus {
     provider: &'static str,
     phase: &'static str,
+    login_state: &'static str,
+    checked_at: Option<i64>,
     next_check_at: Option<u64>,
     delete_on_remove: bool,
 }
@@ -559,9 +561,27 @@ async fn download_status(
     let mut completed = Vec::new();
     for (&provider, queue) in state.downloads.iter() {
         let snapshot = queue.status.read().await;
+        let configured = match provider {
+            Baidu::ID => settings.baidu.has_tokens(),
+            Xunlei::ID => !settings.xunlei.access_token.is_empty(),
+            _ => true,
+        };
+        if !configured {
+            queues.push(QueueStatus {
+                provider,
+                phase: "setup",
+                login_state: "signed_out",
+                checked_at: None,
+                next_check_at: None,
+                delete_on_remove: (queue.recycle_on_remove)(&settings),
+            });
+            continue;
+        }
         queues.push(QueueStatus {
             provider,
             phase: snapshot.phase,
+            login_state: snapshot.login_state,
+            checked_at: snapshot.checked_at,
             next_check_at: snapshot.next_check_at(),
             delete_on_remove: (queue.recycle_on_remove)(&settings),
         });
@@ -627,6 +647,7 @@ struct XunleiView {
     #[serde(flatten)]
     provider: ProviderView,
     auto_refresh: bool,
+    renewal_error: Option<worker::FailureReason>,
     expires_at: Option<i64>,
 }
 
@@ -637,10 +658,9 @@ async fn xunlei_settings(
 ) -> Json<XunleiView> {
     let settings = state.settings.borrow();
     let config = &settings.xunlei;
-    Json(xunlei_view(
-        config,
-        state.xunlei.membership(config.auth_version),
-    ))
+    let mut view = xunlei_view(config, state.xunlei.membership(config.auth_version));
+    view.renewal_error = state.xunlei.renewal_failure(config.auth_version);
+    Json(view)
 }
 
 fn xunlei_view(config: &XunleiSettings, membership: Membership) -> XunleiView {
@@ -648,6 +668,7 @@ fn xunlei_view(config: &XunleiSettings, membership: Membership) -> XunleiView {
         workers: config.workers(),
         membership,
         auto_refresh: !config.refresh_token.is_empty(),
+        renewal_error: None,
         expires_at: config.expires_at,
         provider: ProviderView {
             provider: Xunlei::ID,
@@ -695,6 +716,49 @@ impl XunleiInput {
         settings.merge(old, self.clear_refresh);
         settings
     }
+}
+
+async fn logout_xunlei(
+    State(state): State<AppState>,
+    session: Session,
+    Json(()): Json<()>,
+) -> Result<StatusCode, AppError> {
+    let guard = state.save_lock.clone().lock_owned().await;
+    session.require_active().await?;
+    let mut config = state.settings.borrow().xunlei.clone();
+    config.logout();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        storage::save_xunlei(Path::new(DATABASE), &config).map_err(save_error)?;
+        state.settings.send_modify(|s| s.xunlei = config);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(save_error)?
+}
+
+async fn logout_baidu(
+    State(state): State<AppState>,
+    session: Session,
+    Json(()): Json<()>,
+) -> Result<StatusCode, AppError> {
+    let login = Baidu::login_guard().await;
+    let guard = state.save_lock.clone().lock_owned().await;
+    session.require_active().await?;
+    let mut config = state.settings.borrow().baidu.clone();
+    if !config.has_tokens() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    config.logout();
+    tokio::task::spawn_blocking(move || {
+        let _guards = (guard, login);
+        Baidu::clear_login().map_err(save_error)?;
+        storage::save_baidu(Path::new(DATABASE), &config).map_err(save_error)?;
+        state.settings.send_modify(|s| s.baidu = config);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(save_error)?
 }
 
 async fn save_xunlei_settings(
@@ -850,6 +914,8 @@ fn app(state: AppState, web_access: web_access::AllowedHosts) -> Router {
         .route("/api/v1/baidu/status", post(status))
         .route("/api/v1/xunlei/settings", post(xunlei_settings))
         .route("/api/v1/xunlei/save-settings", post(save_xunlei_settings))
+        .route("/api/v1/baidu/logout", post(logout_baidu))
+        .route("/api/v1/xunlei/logout", post(logout_xunlei))
         .route("/api/v1/baidu/settings", post(baidu_settings))
         .route("/api/v1/downloads/status", post(download_status))
         .route("/api/v1/downloads/update-download", post(update_download))
@@ -932,6 +998,7 @@ async fn main() -> io::Result<()> {
     let (baidu, worker) = worker::spawn(Baidu, updates.clone());
     let save_lock = Arc::new(Mutex::new(()));
     let xunlei_provider = Xunlei::new(settings.clone(), save_lock.clone(), Path::new(DATABASE));
+    let maintenance = tokio::spawn(xunlei_provider.clone().maintain());
     let (xunlei, xl_worker) = worker::spawn(xunlei_provider.clone(), updates);
     let state = AppState {
         xunlei: xunlei_provider,
@@ -952,6 +1019,7 @@ async fn main() -> io::Result<()> {
             tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
         })
         .await;
+    maintenance.abort();
     xl_worker.abort();
     worker.abort();
     let _ = xl_worker.await;

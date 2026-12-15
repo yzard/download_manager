@@ -20,6 +20,7 @@ pub struct Xunlei {
     settings: watch::Sender<Settings>,
     save_lock: Arc<Mutex<()>>,
     renewal: Arc<Mutex<()>>,
+    failure: watch::Sender<Option<(u64, i64, FailureReason)>>,
     database: PathBuf,
     pub(super) user_api: String,
     pub(super) membership: watch::Sender<Membership>,
@@ -47,6 +48,7 @@ impl Xunlei {
             save_lock,
             database: database.into(),
             renewal: Arc::default(),
+            failure: watch::channel(None).0,
             membership: watch::channel(Membership::default()).0,
             user_api: "https://xluser-ssl.xunlei.com/v1".into(),
         }
@@ -109,6 +111,59 @@ impl Xunlei {
         .map_err(io::Error::other)?
     }
 
+    pub fn renewal_failure(&self, revision: u64) -> Option<FailureReason> {
+        self.failure
+            .borrow()
+            .filter(|(rev, _, _)| *rev == revision)
+            .map(|(_, _, reason)| reason)
+    }
+
+    pub async fn maintain(self) {
+        let mut updates = self.settings.subscribe();
+        loop {
+            updates.borrow_and_update();
+            if let Err(error) = self.renew_if_due(api::client).await {
+                eprintln!(
+                    "xunlei automatic renewal failed: {}",
+                    FailureReason::from(&error)
+                );
+            }
+            tokio::select! {
+                _ = updates.changed() => {},
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {},
+            }
+        }
+    }
+
+    pub(super) async fn renew_if_due(
+        &self,
+        make_client: impl FnOnce(&XunleiSettings) -> io::Result<Client>,
+    ) -> io::Result<()> {
+        let now = auth::now()?;
+        let config = {
+            let settings = self.settings.borrow();
+            let c = &settings.xunlei;
+            if c.account_id.is_none()
+                || c.refresh_token.is_empty()
+                || c.validate().is_err()
+                || c.expires_at.is_some_and(|at| at > now + 60)
+                || self.cooldown(c.auth_version, now).is_some()
+            {
+                return Ok(());
+            }
+            c.clone()
+        };
+        let client = make_client(&config)?;
+        self.renew(config, client).await.map(|_| ())
+    }
+
+    fn cooldown(&self, revision: u64, now: i64) -> Option<FailureReason> {
+        self.failure
+            .borrow()
+            .filter(|(rev, until, _)| *rev == revision && now < *until)
+            .map(|(_, _, reason)| reason)
+    }
+
     async fn renew(&self, previous: XunleiSettings, client: Client) -> io::Result<XunleiSettings> {
         // Establish the account with the original bearer before trusting a refresh grant.
         if previous.refresh_token.is_empty() || previous.account_id.is_none() {
@@ -127,11 +182,36 @@ impl Xunlei {
         client: Client,
     ) -> io::Result<XunleiSettings> {
         let _guard = self.renewal.lock().await;
-        let mut config = self.latest(previous.auth_version)?;
+        let config = self.latest(previous.auth_version)?;
         if config.access_token != previous.access_token || config.expires_at != previous.expires_at
         {
             return Ok(config);
         }
+        let now = auth::now()?;
+        if let Some(reason) = self.cooldown(config.auth_version, now) {
+            return Err(io::Error::other(reason));
+        }
+        let revision = config.auth_version;
+        let result = self.request_grant(config, client).await;
+        self.failure
+            .send_replace(result.as_ref().err().map(|error| {
+                let reason = FailureReason::from(error);
+                let delay = if reason == FailureReason::LoginRequired {
+                    900
+                } else {
+                    60
+                };
+                (revision, auth::now().unwrap_or(now) + delay, reason)
+            }));
+        result
+    }
+
+    async fn request_grant(
+        &self,
+        mut config: XunleiSettings,
+        client: Client,
+    ) -> io::Result<XunleiSettings> {
+        let previous = config.clone();
         let response = api::captcha(
             client.post(format!("{}/auth/token", self.user_api)),
             &config,
@@ -145,7 +225,7 @@ impl Xunlei {
         .await
         .map_err(api::network)?;
         if !response.status().is_success() {
-            return Err(if response.status().is_client_error() {
+            return Err(if matches!(response.status().as_u16(), 400 | 401 | 403) {
                 login_required()
             } else {
                 invalid()
@@ -211,7 +291,17 @@ impl Xunlei {
         let due =
             !config.refresh_token.is_empty() && config.expires_at.is_some_and(|at| at <= now + 60);
         if due {
-            config = self.renew(config, client.clone()).await?;
+            match self.renew(config.clone(), client.clone()).await {
+                Ok(next) => config = next,
+                Err(_)
+                    if config
+                        .expires_at
+                        .is_some_and(|at| at > auth::now().unwrap_or(i64::MAX)) =>
+                {
+                    config = self.latest(revision)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let mut renewed = due;
         loop {

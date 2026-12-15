@@ -217,10 +217,10 @@
           <label class="field"><span data-text="xunleiWorkers">会员下载线程数（1–16，默认 8，下次传输生效）</span>
             <input name="workers" type="number" min="1" max="16" step="1" required value="8">
           </label>
-          <h3 class="subsection-title" data-text="xunleiRenew">自动续期（可选）</h3>
+          <h3 class="subsection-title" data-text="xunleiRenew">自动更新 Access Token（可选）</h3>
           <p class="help" id="xunlei-renew-status" role="status"></p>
           <label class="field">Refresh Token <input class="mono" name="refresh_token" type="password" maxlength="4096" aria-describedby="xunlei-renew-help"></label>
-          <p class="help" id="xunlei-renew-help" data-text="xunleiRenewHelp">可填写同一会话的刷新令牌。更换 Authorization、设备或客户端时，请重新填写刷新令牌，否则将关闭续期。</p>
+          <p class="help" id="xunlei-renew-help" data-text="xunleiRenewHelp">此授权只用于更新登录状态，不会续费会员。已绑定账号可单独补填同一会话的 refresh_token。更换 Authorization、设备或客户端时，请重新填写刷新令牌，否则将关闭续期。</p>
           <label class="switch-option" id="xunlei-clear" hidden><input name="clear_refresh" type="checkbox"> <span data-text="xunleiClear">保存时清除刷新令牌</span></label>
           <div class="provider-options"></div>
           <div class="form-footer">
@@ -230,6 +230,15 @@
           </div>
         </fieldset>
       </form>
+      <template id="cloud-login">
+        <div class="cloud-login">
+          <span class="cloud-state" role="status"></span>
+          <div class="actions">
+            <button type="submit" data-text="login">登录</button>
+            <button type="button" data-text="logout">退出</button>
+          </div>
+        </div>
+      </template>
       <template id="provider-options">
           <div class="field-grid interval">
             <label class="field"><span data-text="monitorDirectory">网盘监控目录</span> <input class="mono" name="monitor_directory" required spellcheck="false" placeholder="/NAS下载" maxlength="4096"></label>

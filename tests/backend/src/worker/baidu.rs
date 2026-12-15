@@ -56,3 +56,24 @@ fn reports_only_a_classified_reason_from_provider_output() {
     );
     assert_eq!(transfer_failure("下载失败: unrecognized detail"), None);
 }
+
+#[test]
+fn logout_preserves_other_pcs_accounts_and_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pcs_config.json");
+    let hash = dir.path().join(".login-hash");
+    fs::write(
+        &path,
+        br#"{"baidu_active_uid":7,"baidu_user_list":[{"uid":7},{"uid":8}],"threads":4}"#,
+    )
+    .unwrap();
+    fs::write(&hash, "fixture").unwrap();
+    clear_cache(&path, &hash).unwrap();
+    clear_cache(&path, &hash).unwrap();
+    assert!(!hash.exists());
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"baidu_active_uid":0,"baidu_user_list":[{"uid":8}],"threads":4})
+    );
+}

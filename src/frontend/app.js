@@ -8,6 +8,7 @@ const providers = {
   xunlei: document.querySelector("#xunlei-form"),
 };
 for (const [provider, form] of Object.entries(providers)) {
+  form.querySelector("legend").after(document.querySelector("#cloud-login").content.cloneNode(true));
   const fields = document.querySelector("#provider-options").content.cloneNode(true);
   for (const node of fields.querySelectorAll("[id]")) node.id = node.id.replace("provider-", provider + "-");
   for (const node of fields.querySelectorAll("[aria-describedby]")) {
@@ -121,7 +122,7 @@ function applyLanguage(next) {
     showMessage(element, element.dataset.message);
   }
   if (current) renderDownloads();
-  if (dialog.open && current) renderXunleiLogin();
+  if (dialog.open && current) renderCloudLogin();
 }
 
 function showSession(next, message) {
@@ -213,9 +214,9 @@ async function submitJson(path, payload) {
 function bindForm(form, onSubmit) {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const submit = form.querySelector('[type="submit"]');
+    const buttons = form.querySelectorAll('button[type="submit"], .cloud-login button');
     const message = form.querySelector(".error");
-    submit.disabled = true;
+    for (const button of buttons) button.disabled = true;
     showMessage(message, "");
     const saved = form.querySelector('[data-text="settingsSaved"]');
     if (saved) saved.hidden = true;
@@ -225,7 +226,8 @@ function bindForm(form, onSubmit) {
     } catch (failure) {
       showMessage(message, text(failure.message) ? failure.message : "requestFailed");
     } finally {
-      submit.disabled = false;
+      for (const button of buttons) button.disabled = false;
+      if (dialog.open && current) renderCloudLogin();
     }
   });
 }
@@ -270,7 +272,18 @@ function updateBaseUrlField() {
   showMessage(document.querySelector("#base-url-help"), message);
 }
 
-function renderXunleiLogin() {
+function renderCloudLogin() {
+  for (const [provider, form] of Object.entries(providers)) {
+    const queue = downloadStatus.queues.find((q) => q.provider === provider);
+    const configured = current[provider].has_tokens;
+    const state = configured ? queue?.login_state || "checking" : "signed_out";
+    const label = form.querySelector(".cloud-state");
+    const checked = configured && queue?.checked_at;
+    label.dataset.state = state;
+    label.textContent = text("cloud_" + state) + (checked
+      ? " · " + text("cloudChecked").replace("{time}", new Date(checked * 1000).toLocaleTimeString(language)) : "");
+    form.querySelector(".cloud-login [data-text=logout]").disabled = !configured || form.querySelector(".primary").disabled;
+  }
   const config = current.xunlei;
   const member = config.membership;
   const membership = document.querySelector("#xunlei-membership");
@@ -280,8 +293,12 @@ function renderXunleiLogin() {
     : text(member?.expires_at ? "xunleiExpired" : "xunleiStandard");
   const status = document.querySelector("#xunlei-renew-status");
   const failed = downloadStatus.queues.some((q) => q.provider === "xunlei" && q.phase === "login_failed");
-  const details = [text(config.auto_refresh ? "xunleiAutomatic" : "xunleiManual")];
-  if (failed) details.unshift(text("xunleiReauth"));
+  const renewalState = !config.auto_refresh ? "xunleiManual"
+    : config.renewal_error?.kind === "login_required" ? "xunleiRejected"
+    : config.renewal_error ? "xunleiRetry"
+    : config.expires_at ? "xunleiAutomatic" : "xunleiPending";
+  const details = [text(renewalState)];
+  if (failed && config.has_tokens) details.unshift(text("xunleiReauth"));
   if (Number.isFinite(config.expires_at)) {
     const time = new Date(config.expires_at * 1000).toLocaleString(language);
     details.push(text("xunleiExpiry").replace("{time}", time));
@@ -306,7 +323,7 @@ function openSettings() {
     for (const field of form.querySelectorAll('input[type="password"]')) field.required = !config.has_tokens && field.name !== "refresh_token";
     showMessage(form.querySelector("#settings-description, #xunlei-description"), config.has_tokens ? "keepTokens" : provider === "baidu" ? "enterTokens" : "");
   }
-  renderXunleiLogin();
+  renderCloudLogin();
   dialog.showModal();
 }
 
@@ -323,6 +340,31 @@ bindForm(generalForm, async (payload) => {
 });
 
 for (const [provider, form] of Object.entries(providers)) {
+  form.querySelector(".cloud-login [data-text=logout]").addEventListener("click", async () => {
+    if (!confirm(text("cloudLogout").replace("{provider}", text(provider)))) return;
+    const message = form.querySelector(".error");
+    showMessage(message, "");
+    form.querySelector(".form-status").hidden = true;
+    const buttons = form.querySelectorAll("button");
+    for (const button of buttons) button.disabled = true;
+    try {
+      await submitJson(`/api/v1/${provider}/logout`, null);
+      Object.assign(current[provider], {has_tokens: false, setup_required: true, auto_refresh: false, expires_at: null, membership: null});
+      for (const token of form.querySelectorAll('input[type="password"]')) {
+        token.value = "";
+        token.required = token.name !== "refresh_token";
+      }
+      if (provider === "xunlei") form.elements.clear_refresh.checked = false;
+      showMessage(form.querySelector("#settings-description, #xunlei-description"), provider === "baidu" ? "enterTokens" : "");
+      downloadStatus.files = downloadStatus.files.filter((row) => row.provider !== provider);
+      renderDownloads();
+    } catch (failure) {
+      showMessage(message, text(failure.message) ? failure.message : "requestFailed");
+    } finally {
+      for (const button of buttons) button.disabled = false;
+      if (current) renderCloudLogin();
+    }
+  });
   bindForm(form, async (payload) => {
     const options = {
       monitor_directory: payload.monitor_directory.trim(),
@@ -338,11 +380,11 @@ for (const [provider, form] of Object.entries(providers)) {
     if (provider === "xunlei") {
       current.xunlei = await response.json();
       form.elements.clear_refresh.checked = false;
-      renderXunleiLogin();
+      renderCloudLogin();
     }
     Object.assign(current[provider], options, {has_tokens: true, setup_required: false});
     const queue = downloadStatus?.queues.find((entry) => entry.provider === provider);
-    if (queue) queue.delete_on_remove = options.delete_on_remove;
+    if (queue) Object.assign(queue, {delete_on_remove: options.delete_on_remove, login_state: "checking", checked_at: null, phase: "checking"});
     for (const token of form.querySelectorAll('input[type="password"]')) {
       token.value = "";
       token.required = false;
@@ -683,7 +725,7 @@ async function refresh() {
   try {
     if (document.hidden) return;
     if (performance.now() >= renewAt) await refreshSession("sessionExpired", true);
-    if (dialog.open || passwordDialog.open) return;
+    if (passwordDialog.open) return;
     if (!session || session.account_setup) {
       await refreshSession();
     }
@@ -701,7 +743,23 @@ async function refresh() {
     }
     if (!response.ok || !xunleiResponse.ok || !downloadsResponse.ok) throw new Error();
     const [baidu, xunlei, nextDownloads] = await Promise.all([response.json(), xunleiResponse.json(), downloadsResponse.json()]);
-    if (generation !== sessionGeneration || dialog.open || passwordDialog.open) return;
+    if (generation !== sessionGeneration || passwordDialog.open) return;
+    if (dialog.open) {
+      if (Object.values(providers).some((form) => form.querySelector(".primary").disabled)) return;
+      downloadStatus = nextDownloads;
+      for (const config of [baidu, xunlei]) {
+        const form = providers[config.provider];
+        if (current[config.provider].has_tokens !== config.has_tokens) {
+          current[config.provider].has_tokens = config.has_tokens;
+          current[config.provider].setup_required = config.setup_required;
+          for (const token of form.querySelectorAll('input[type="password"]')) token.required = !config.has_tokens && token.name !== "refresh_token";
+          showMessage(form.querySelector("#settings-description, #xunlei-description"), config.has_tokens ? "keepTokens" : config.provider === "baidu" ? "enterTokens" : "");
+        }
+      }
+      for (const key of ["membership", "auto_refresh", "expires_at", "renewal_error"]) current.xunlei[key] = xunlei[key];
+      renderCloudLogin();
+      return;
+    }
     current = {baidu, xunlei};
     downloadStatus = nextDownloads;
     settingsButton.disabled = false;
@@ -711,6 +769,10 @@ async function refresh() {
       openSettings();
     }
   } catch {
+    if (dialog.open && current) {
+      for (const queue of downloadStatus.queues) Object.assign(queue, {login_state: "unknown", checked_at: null});
+      renderCloudLogin();
+    }
     if (session?.username) showPhase("reconnecting", "reconnecting");
     else showMessage(loginMessage, "reconnecting");
   } finally {

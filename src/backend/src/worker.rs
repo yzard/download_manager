@@ -186,6 +186,8 @@ pub struct Download {
 pub struct Snapshot {
     live_rate: Option<(String, ReceiveRate)>,
     pub phase: &'static str,
+    pub login_state: &'static str,
+    pub checked_at: Option<i64>,
     account: String,
     files: Vec<Download>,
     history: Vec<Download>,
@@ -193,6 +195,15 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    fn record_login(&mut self, error: Option<&io::Error>) {
+        self.checked_at = crate::auth::now().ok();
+        self.login_state = match error.map(FailureReason::from) {
+            None => "connected",
+            Some(FailureReason::LoginRequired) => "rejected",
+            Some(_) => "unknown",
+        };
+    }
+
     pub fn next_check_at(&self) -> Option<u64> {
         let deadline = self.next_scan?;
         let now = Instant::now();
@@ -284,10 +295,21 @@ async fn download<P: DownloadProvider>(
         sleep_until(deadline).await;
         queue.session.list().await
     };
+    let mut updates = queue.settings.clone();
     let scan = refresh_at(*next_scan);
     tokio::pin!(scan);
     loop {
         let event = tokio::select! {
+            changed = updates.changed() => {
+                if changed.is_err() || !queue.session.current(&updates.borrow()) {
+                    transfer.stop().await?;
+                    return Ok(());
+                }
+                // An explicit sign-in with unchanged credentials should promptly
+                // verify the session even during a long-running transfer.
+                scan.set(refresh_at(Instant::now()));
+                continue;
+            }
             request = requests.recv() => {
                 let Some(request) = request else { return Ok(()); };
                 if queue.handle(request, Some((&file.id, &mut transfer))).await {
@@ -298,6 +320,7 @@ async fn download<P: DownloadProvider>(
             result = &mut scan => {
                 *next_scan = schedule_scan(queue.status, queue.interval).await;
                 scan.set(refresh_at(*next_scan));
+                queue.status.write().await.record_login(result.as_ref().err());
                 let result = match result {
                     Ok(files) if queue.session.current(&queue.settings.borrow()) => queue.reconcile(files, true).await,
                     Ok(_) => continue,
@@ -371,19 +394,28 @@ async fn run<P: DownloadProvider>(
             {
                 let mut snapshot = status.write().await;
                 snapshot.phase = "checking";
+                snapshot.login_state = "checking";
+                snapshot.checked_at = None;
                 snapshot.next_scan = Some(Instant::now());
             }
             match provider.connect(&current).await {
                 Ok(session) => Some(session),
                 Err(error) => {
                     eprintln!("{} connection failed: {error}", P::ID);
-                    status.write().await.phase = "login_failed";
+                    let mut snapshot = status.write().await;
+                    snapshot.record_login(Some(&error));
+                    snapshot.phase = if snapshot.login_state == "rejected" {
+                        "login_failed"
+                    } else {
+                        "download_failed"
+                    };
                     None
                 }
             }
         } else {
             *status.write().await = Snapshot {
                 phase: "setup",
+                login_state: "signed_out",
                 ..Snapshot::default()
             };
             None
@@ -445,6 +477,7 @@ async fn run<P: DownloadProvider>(
             }
             let mut snapshot = status.write().await;
             if let Err(error) = &scan_result {
+                snapshot.record_login(Some(error));
                 eprintln!("{} queue scan failed: {error}", P::ID);
             }
             snapshot.phase = if scan_result
