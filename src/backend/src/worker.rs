@@ -63,6 +63,7 @@ pub trait DownloadSession: Send + Sync {
     type Transfer: DownloadTransfer;
 
     fn account(&self) -> &str;
+    fn local_path(&self, path: &str) -> Option<std::path::PathBuf>;
     fn current(&self, settings: &Settings) -> bool;
     fn contains(&self, path: &str) -> bool;
     fn listed_size(&self, bytes: u64) -> u64;
@@ -177,6 +178,10 @@ pub struct Download {
     pub local_progress: Option<LocalProgress>,
     pub completion: Option<Completion>,
     #[serde(skip)]
+    local_path: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_missing: Option<bool>,
+    #[serde(skip)]
     pub remote_id: String,
     #[serde(skip)]
     pub source_size: u64,
@@ -238,19 +243,60 @@ impl Snapshot {
     }
 
     pub fn completed_files(&self) -> Vec<Download> {
-        let mut files = self.history.clone();
-        files.sort_by(|a, b| {
-            b.completion
-                .map(|entry| entry.at)
-                .cmp(&a.completion.map(|entry| entry.at))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        files
+        self.history.clone()
     }
 
     fn file_mut(&mut self, id: &str) -> Option<&mut Download> {
         self.files.iter_mut().find(|file| file.id == id)
     }
+}
+
+// Only report absence when the mount is available and no symlink was traversed.
+fn missing_file(root: &Path, path: &Path) -> Option<bool> {
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut current = root.to_owned();
+    for part in relative.components() {
+        current.push(part);
+        match current.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => return None,
+            Ok(meta) if current == path => return Some(!meta.is_file()),
+            Ok(meta) if !meta.is_dir() => return None,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(true),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub fn check_history(root: &Path, mut files: Vec<Download>) -> Vec<Download> {
+    files.sort_by(|a, b| {
+        b.completion
+            .map(|entry| entry.at)
+            .cmp(&a.completion.map(|entry| entry.at))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    if root.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        for row in &mut files {
+            if matches!(
+                row.completion.map(|entry| entry.reason),
+                Some(CompletionReason::Downloaded | CompletionReason::AlreadyLocal)
+            ) {
+                row.local_missing = row
+                    .local_path
+                    .as_deref()
+                    .and_then(|path| missing_file(root, path));
+            }
+        }
+    }
+    files
 }
 
 async fn schedule_scan(status: &RwLock<Snapshot>, interval: Duration) -> Instant {

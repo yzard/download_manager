@@ -116,6 +116,9 @@ impl Session {
 
 impl DownloadSession for Session {
     type Transfer = Transfer;
+    fn local_path(&self, path: &str) -> Option<PathBuf> {
+        self.destination(path).ok()
+    }
     fn account(&self) -> &str {
         &self.account
     }

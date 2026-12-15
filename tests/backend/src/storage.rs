@@ -109,7 +109,7 @@ fn xunlei_settings_survive_v9_migration_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.db");
     let conn = connect(&path).unwrap();
-    conn.execute_batch("DROP TABLE xunlei_settings; PRAGMA user_version=9;")
+    conn.execute_batch("DROP TABLE xunlei_settings; ALTER TABLE download_records DROP COLUMN local_path; PRAGMA user_version=9;")
         .unwrap();
     drop(conn);
     let mut settings = load_xunlei(&path).unwrap();

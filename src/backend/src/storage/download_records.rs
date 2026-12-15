@@ -11,6 +11,7 @@ SELECT file_id
      , downloaded_bytes
      , completion_reason
      , completed_at
+     , local_path
   FROM download_records
  WHERE provider = ?1
    AND account_id = ?2";
@@ -26,13 +27,15 @@ INSERT INTO download_records (
   , downloaded_bytes
   , completion_reason
   , completed_at
+  , local_path
 )
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
 ON CONFLICT (provider, account_id, file_id, cloud_path, source_size) DO UPDATE
 SET total_bytes = excluded.total_bytes
   , downloaded_bytes = excluded.downloaded_bytes
   , completion_reason = excluded.completion_reason
   , completed_at = excluded.completed_at
+  , local_path = excluded.local_path
 WHERE download_records.completion_reason IS NULL";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -74,8 +77,9 @@ pub struct Completion {
     pub at: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
+    pub local_path: Option<String>,
     pub total: u64,
     pub downloaded: u64,
     pub completion: Option<Completion>,
@@ -102,6 +106,7 @@ pub fn load(db: &Path, provider: &str, account: &str) -> io::Result<Records> {
             Ok((
                 (row.get(0)?, row.get(1)?, read_bytes(row, 2)?),
                 Record {
+                    local_path: row.get(7)?,
                     total: read_bytes(row, 3)?,
                     downloaded: read_bytes(row, 4)?,
                     completion,
@@ -133,7 +138,8 @@ pub fn save(db: &Path, provider: &str, account: &str, records: &Records) -> io::
                     i64::try_from(record.total).map_err(io::Error::other)?,
                     i64::try_from(record.downloaded).map_err(io::Error::other)?,
                     record.completion.map(|entry| entry.reason.as_str()),
-                    record.completion.map(|entry| entry.at)
+                    record.completion.map(|entry| entry.at),
+                    record.local_path
                 ])
                 .map_err(io::Error::other)?;
         }

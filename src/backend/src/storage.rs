@@ -6,7 +6,7 @@ use crate::settings::{BaiduSettings, GeneralSettings, Language, XunleiSettings};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
 
-const SCHEMA_VERSION: u32 = 10;
+const SCHEMA_VERSION: u32 = 11;
 
 const LOAD_BAIDU: &str = "
 SELECT bduss
@@ -75,7 +75,7 @@ fn connect(path: &Path) -> io::Result<Connection> {
         let version = schema_version(&transaction)?;
         match version {
             0 => transaction.execute_batch(include_str!("../schema.sql")),
-            1..=9 => {
+            1..=10 => {
                 for (target, migration) in [
                     (
                         2,
@@ -95,6 +95,10 @@ fn connect(path: &Path) -> io::Result<Connection> {
                         include_str!("../migrations/009_download_record_sizes.sql"),
                     ),
                     (10, include_str!("../migrations/010_xunlei.sql")),
+                    (
+                        11,
+                        include_str!("../migrations/011_download_local_path.sql"),
+                    ),
                 ] {
                     if version < target {
                         transaction

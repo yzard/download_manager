@@ -593,7 +593,14 @@ async fn download_status(
             completed.extend(snapshot.completed_files());
         }
     }
-    files.extend(completed);
+    if !completed.is_empty() {
+        let history = tokio::task::spawn_blocking(move || {
+            worker::check_history(Path::new("/downloads"), completed)
+        })
+        .await
+        .map_err(|_| AppError(StatusCode::INTERNAL_SERVER_ERROR, "requestFailed"))?;
+        files.extend(history);
+    }
     Ok(Json(DownloadStatus { queues, files }))
 }
 

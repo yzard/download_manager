@@ -90,6 +90,8 @@ fn history_file(
         },
         last_failure: None,
         local_progress: None,
+        local_path: record.local_path.map(Into::into),
+        local_missing: None,
         completion: record.completion,
     }
 }
@@ -142,7 +144,7 @@ impl<P: DownloadProvider> Queue<'_, P> {
         .await
         .map_err(io::Error::other)??;
         let mut snapshot = self.status.write().await;
-        snapshot.history = Self::history(&account, records);
+        snapshot.history = self.history(&account, records);
         snapshot.account = account;
         Ok(())
     }
@@ -228,6 +230,7 @@ impl<P: DownloadProvider> Queue<'_, P> {
             changes.insert(
                 (file_id.clone(), path.clone(), *source_size),
                 Record {
+                    local_path: None,
                     total: record.total,
                     downloaded: prior
                         .map_or(record.downloaded, saved_bytes)
@@ -286,6 +289,7 @@ impl<P: DownloadProvider> Queue<'_, P> {
             };
             let total = progress.total.unwrap_or(file.size);
             let pending = Record {
+                local_path: None,
                 total,
                 downloaded: progress.downloaded.min(total),
                 completion: None,
@@ -294,6 +298,8 @@ impl<P: DownloadProvider> Queue<'_, P> {
                 changes.insert(key, pending);
             }
             next.push(Download {
+                local_path: None,
+                local_missing: None,
                 id,
                 provider: P::ID,
                 path: file.path,
@@ -310,17 +316,22 @@ impl<P: DownloadProvider> Queue<'_, P> {
         let mut snapshot = self.status.write().await;
         snapshot.account = account.clone();
         snapshot.files = next;
-        snapshot.history = Self::history(&account, records);
+        snapshot.history = self.history(&account, records);
         Ok(())
     }
 
-    fn history(account: &str, records: Records) -> Vec<Download> {
+    fn history(&self, account: &str, records: Records) -> Vec<Download> {
         records
             .into_iter()
             .filter_map(|((id, path, size), record)| {
-                record
-                    .completion
-                    .map(|_| history_file(P::ID, account, id, path, size, record))
+                record.completion.map(|_| {
+                    let mut row = history_file(P::ID, account, id, path, size, record);
+                    // Pre-v11 records have no saved destination.
+                    if row.local_path.is_none() {
+                        row.local_path = self.session.local_path(&row.path);
+                    }
+                    row
+                })
             })
             .collect()
     }
@@ -350,6 +361,10 @@ impl<P: DownloadProvider> Queue<'_, P> {
             .or(file.progress.total)
             .unwrap_or(progress.downloaded);
         let record = Record {
+            local_path: self
+                .session
+                .local_path(&file.path)
+                .and_then(|path| path.into_os_string().into_string().ok()),
             total,
             downloaded: match reason {
                 CompletionReason::Downloaded | CompletionReason::AlreadyLocal => total,
@@ -364,7 +379,7 @@ impl<P: DownloadProvider> Queue<'_, P> {
         };
         self.save_records(&Records::from([(
             (file.remote_id.clone(), file.path.clone(), file.source_size),
-            record,
+            record.clone(),
         )]))
         .await?;
         let mut snapshot = self.status.write().await;

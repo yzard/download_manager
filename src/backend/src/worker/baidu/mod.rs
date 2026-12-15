@@ -183,7 +183,7 @@ impl DownloadProvider for Baidu {
     }
 }
 
-impl BaiduSession {
+impl DownloadSession for BaiduSession {
     fn local_path(&self, path: &str) -> Option<std::path::PathBuf> {
         cleanup::expected_path(
             &self.current.general.download_directory,
@@ -191,9 +191,7 @@ impl BaiduSession {
             path,
         )
     }
-}
 
-impl DownloadSession for BaiduSession {
     type Transfer = BaiduTransfer;
 
     fn account(&self) -> &str {

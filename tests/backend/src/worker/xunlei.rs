@@ -32,6 +32,8 @@ pub(super) fn file() -> Download {
             total: Some(3),
             speed: 0,
         },
+        local_path: None,
+        local_missing: None,
         completion: None,
         last_failure: None,
         local_progress: None,

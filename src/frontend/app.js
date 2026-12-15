@@ -746,6 +746,9 @@ function renderFile(file, row = document.createElement("tr")) {
     ? text("state_downloaded")
     : text("state_" + file.status) || file.status;
   badge.replaceChildren(pill);
+  if (archived && !remoteGone && file.local_missing === true) {
+    showStatusDetail(badge, text("downloadMissingLocal"), "failure");
+  }
   if (remoteGone) {
     showStatusDetail(badge, text("completion_" + file.completion.reason), "remote");
   }
@@ -913,7 +916,12 @@ function renderDownloads() {
   showMessage(empty, setupRequired() ? "saveToStart" : "noDownloads");
 }
 
+let refreshTimer;
+let refreshGeneration = 0;
+
 async function refresh() {
+  clearTimeout(refreshTimer);
+  const request = ++refreshGeneration;
   try {
     if (document.hidden) return;
     if (performance.now() >= renewAt) await refreshSession("sessionExpired", true);
@@ -928,14 +936,14 @@ async function refresh() {
       postJson("/api/v1/xunlei/settings", {}),
       postJson("/api/v1/downloads/status", {include_completed: filterValue() === "all"}),
     ]);
-    if (generation !== sessionGeneration) return;
+    if (request !== refreshGeneration || generation !== sessionGeneration) return;
     if (response.status === 401 || xunleiResponse.status === 401 || downloadsResponse.status === 401) {
       await refreshSession("sessionExpired", true);
       return;
     }
     if (!response.ok || !xunleiResponse.ok || !downloadsResponse.ok) throw new Error();
     const [baidu, xunlei, nextDownloads] = await Promise.all([response.json(), xunleiResponse.json(), downloadsResponse.json()]);
-    if (generation !== sessionGeneration || passwordDialog.open) return;
+    if (request !== refreshGeneration || generation !== sessionGeneration || passwordDialog.open) return;
     if (dialog.open) {
       if (smsBusy || Object.values(providers).some((form) => form.querySelector(".primary").disabled)) return;
       downloadStatus = nextDownloads;
@@ -959,6 +967,7 @@ async function refresh() {
       openSettings();
     }
   } catch {
+    if (request !== refreshGeneration) return;
     if (dialog.open && current) {
       for (const queue of downloadStatus.queues) Object.assign(queue, {login_state: "unknown", checked_at: null});
       renderCloudLogin();
@@ -966,10 +975,13 @@ async function refresh() {
     if (session?.username) showPhase("reconnecting", "reconnecting");
     else showMessage(loginMessage, "reconnecting");
   } finally {
-    setTimeout(refresh, 1000);
+    if (request === refreshGeneration) refreshTimer = setTimeout(refresh, 1000);
   }
 }
 
-downloadFilter.addEventListener("change", renderDownloads);
+downloadFilter.addEventListener("change", () => {
+  renderDownloads();
+  refresh();
+});
 enableColumnResizing();
 refresh();

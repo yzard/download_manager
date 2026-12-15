@@ -168,6 +168,7 @@ const messages = {
   completion_remote_replaced: ["远程文件已替换", "Remote file replaced"],
   completion_remote_moved: ["远程文件已移动", "Remote file moved"],
   state_complete: ["已完成", "Complete"],
+  downloadMissingLocal: ["下载完的文件已丢失", "Downloaded file is missing"],
   state_downloaded: ["已下载", "Downloaded"],
   state_existing: ["已存在", "Already exists"],
   state_failed: ["等待重试", "Waiting to retry"],

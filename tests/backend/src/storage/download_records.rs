@@ -6,6 +6,7 @@ fn completion_survives_reopening_and_pending_updates() {
     let db = dir.path().join("history.sqlite3");
     let key = ("1".to_owned(), "/docs/example".to_owned(), 10);
     let pending = Record {
+        local_path: None,
         total: 10,
         downloaded: 4,
         completion: None,
@@ -14,7 +15,7 @@ fn completion_survives_reopening_and_pending_updates() {
         &db,
         "fixture",
         "one",
-        &Records::from([(key.clone(), pending)]),
+        &Records::from([(key.clone(), pending.clone())]),
     )
     .unwrap();
     let completed = Record {
@@ -22,20 +23,20 @@ fn completion_survives_reopening_and_pending_updates() {
             reason: CompletionReason::RemoteDeleted,
             at: 1,
         }),
-        ..pending
+        ..pending.clone()
     };
     save(
         &db,
         "fixture",
         "one",
-        &Records::from([(key.clone(), completed)]),
+        &Records::from([(key.clone(), completed.clone())]),
     )
     .unwrap();
     save(
         &db,
         "fixture",
         "one",
-        &Records::from([(key.clone(), pending)]),
+        &Records::from([(key.clone(), pending.clone())]),
     )
     .unwrap();
     assert_eq!(
@@ -66,6 +67,7 @@ fn migrates_v8_history_and_keeps_different_sizes_separate() {
     drop(legacy);
 
     let pending = Record {
+        local_path: None,
         total: 20,
         downloaded: 0,
         completion: None,
@@ -75,7 +77,7 @@ fn migrates_v8_history_and_keeps_different_sizes_separate() {
         &db,
         "fixture",
         "one",
-        &Records::from([(key.clone(), pending)]),
+        &Records::from([(key.clone(), pending.clone())]),
     )
     .unwrap();
     let records = load(&db, "fixture", "one").unwrap();
@@ -83,6 +85,7 @@ fn migrates_v8_history_and_keeps_different_sizes_separate() {
     assert_eq!(
         records.get(&("1".to_owned(), "/docs/example".to_owned(), 10)),
         Some(&Record {
+            local_path: None,
             total: 10,
             downloaded: 10,
             completion: Some(Completion {

@@ -42,6 +42,9 @@ impl DownloadProvider for TestProvider {
 
 impl DownloadSession for TestProvider {
     type Transfer = TestTransfer;
+    fn local_path(&self, path: &str) -> Option<std::path::PathBuf> {
+        Some(Path::new("/downloads").join(path.trim_start_matches('/')))
+    }
     fn account(&self) -> &str {
         "account"
     }
@@ -249,7 +252,8 @@ async fn one_shared_queue_pauses_resumes_and_reconciles_external_removals() {
     assert!(action(&sender, b, QueueAction::Remove, true).await.is_ok());
     assert_eq!(cloud.0.lock().unwrap().recycled, ["/b"]);
     assert!(status.read().await.files().is_empty());
-    let history = status.read().await.completed_files();
+    let mut history = status.read().await.completed_files();
+    history.sort_by(|a, b| a.path.cmp(&b.path));
     assert_eq!(
         history
             .iter()
@@ -407,6 +411,38 @@ async fn completed_history_is_loaded_after_restart_and_missing_files_are_archive
     let snapshot = restarted.read().await;
     assert!(snapshot.files().is_empty());
     let history = snapshot.completed_files();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut sample = history.clone();
+    for row in &mut sample {
+        row.local_path = Some(root.join(row.path.trim_start_matches('/')));
+    }
+    let checked = check_history(root, sample.clone());
+    for row in checked {
+        assert_eq!(
+            row.local_missing,
+            if row.path == "/downloaded" {
+                Some(true)
+            } else {
+                None
+            }
+        );
+        assert!(
+            serde_json::to_value(row)
+                .unwrap()
+                .get("local_path")
+                .is_none()
+        );
+    }
+    std::fs::write(root.join("downloaded"), b"restored").unwrap();
+    assert_eq!(
+        check_history(root, sample)
+            .iter()
+            .find(|row| row.path == "/downloaded")
+            .unwrap()
+            .local_missing,
+        Some(false)
+    );
     let gone = history
         .iter()
         .find(|row| row.path == "/disappeared")
@@ -438,4 +474,14 @@ async fn completed_history_is_loaded_after_restart_and_missing_files_are_archive
     assert_eq!(replacement.progress.downloaded, 0);
     assert_eq!(snapshot.completed_files().len(), 2);
     assert_eq!(provider.0.lock().unwrap().inspected_local, ["/downloaded"]);
+}
+
+#[test]
+fn missing_history_checks_do_not_follow_symlinks_or_escape_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::os::unix::fs::symlink(root.join("absent"), root.join("link")).unwrap();
+    assert_eq!(missing_file(root, &root.join("link/child")), None);
+    assert_eq!(missing_file(root, &root.join("../outside")), None);
+    assert_eq!(missing_file(root, &root.join("nested/file")), Some(true));
 }
