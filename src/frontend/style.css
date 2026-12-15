@@ -922,3 +922,32 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
 .refresh-result:empty { display: none; }
 .refresh-result.refresh-error { color: var(--danger); }
 .refresh-result[data-message="xunleiVerified"] { color: var(--success); }
+
+.sms-login {
+  margin-top: var(--space-3);
+  padding: var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.sms-title { margin-top: 0; padding-top: 0; border-top: 0; }
+.sms-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+.sms-field { flex: 1 1 auto; margin-top: 0; }
+.sms-row button { flex: none; height: 38px; white-space: nowrap; }
+.sms-submit {
+  color: var(--primary-ink);
+  background: var(--primary);
+  border-color: var(--primary);
+}
+.sms-submit:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.sms-status:empty { display: none; }
+.sms-status[data-kind="error"] { color: var(--danger); }
+.sms-status[data-kind="success"] { color: var(--success); }
+@media (max-width: 720px) {
+  .sms-row { flex-direction: column; align-items: stretch; }
+}

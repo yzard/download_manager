@@ -212,3 +212,249 @@ async fn official_site_signed_out() {
         State::LoginRequired
     );
 }
+
+#[test]
+fn phone_and_sms_code_validation_handles_formats_and_rejects_invalid() {
+    use download_manager_browser::{SmsLoginError, normalize_phone, normalize_sms_code};
+    for valid in [
+        "13800138000",
+        " 138 0013 8000 ",
+        "+86 138-0013-8000",
+        "008613800138000",
+        "8613800138000",
+    ] {
+        assert_eq!(normalize_phone(valid), Ok("13800138000".to_owned()));
+    }
+    for invalid in [
+        "",
+        "12345",
+        "23800138000",
+        "12800138000",
+        "1380013800a",
+        "138001380001",
+    ] {
+        assert_eq!(normalize_phone(invalid), Err(SmsLoginError::InvalidPhone));
+    }
+    for valid in ["1234", "654321", " 00112233 "] {
+        assert!(normalize_sms_code(valid).is_ok());
+    }
+    for invalid in ["", "123", "123456789", "12ab56", "12 34"] {
+        assert_eq!(normalize_sms_code(invalid), Err(SmsLoginError::InvalidCode));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local Chrome with sandbox"]
+async fn sms_login_end_to_end_via_iframe_and_wrong_code_retry() {
+    use download_manager_browser::{LaunchOptions, SmsLoginError, SmsLoginSession};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (content_type, body) = if first_line.contains("/auth-frame") {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<!doctype html><html><body>
+                        <div class="xluweb-login-panel">
+                          <div class="xluweb-login-tabs__title">
+                            <span class="xluweb-login-tabs__item is-active">手机验证登录</span>
+                            <span class="xluweb-login-tabs__item">账号密码登录</span>
+                          </div>
+                          <input type="text" class="xlubase-login-input" placeholder="请输入手机号" value="">
+                          <input type="text" class="xlubase-login-input" placeholder="请输入验证码" maxlength="6" value="">
+                          <span class="xlubase-login-content__code" aria-disabled="false">获取验证码</span>
+                          <p class="xlucommon-login-note"></p>
+                          <div class="xluweb-login-button-wrapper"><button type="button" class="xlucommon-login-button">登录</button></div>
+                          <div class="xlucommon-login-agreement"><input type="checkbox" class="xlucommon-login-checkbox"></div>
+                          <div id="shield-app"></div>
+                        </div>
+                        <script>
+                          const phoneInput = document.querySelector('input[placeholder="请输入手机号"]');
+                          const codeInput = document.querySelector('input[placeholder="请输入验证码"]');
+                          const sendBtn = document.querySelector('.xlubase-login-content__code');
+                          const submitBtn = document.querySelector('.xlucommon-login-button');
+                          const note = document.querySelector('.xlucommon-login-note');
+                          const agree = document.querySelector('.xlucommon-login-checkbox');
+                          let sent = false;
+                          sendBtn.addEventListener('click', () => {
+                            if (!agree.checked) {
+                              note.textContent = '请先同意协议';
+                              note.classList.add('is-show');
+                              return;
+                            }
+                            if (phoneInput.value !== '13800138000') {
+                              note.textContent = '请输入正确的手机号';
+                              note.classList.add('is-show');
+                              return;
+                            }
+                            note.textContent = '';
+                            note.classList.remove('is-show');
+                            sent = true;
+                            sendBtn.textContent = '59秒后重新获取';
+                            sendBtn.classList.add('is-disabled');
+                            sendBtn.setAttribute('aria-disabled', 'true');
+                          });
+                          submitBtn.addEventListener('click', () => {
+                            if (!sent || codeInput.value !== '654321') {
+                              note.textContent = '验证码错误，请重新输入';
+                              note.classList.add('is-show');
+                              return;
+                            }
+                            window.top.location.assign('/drive');
+                          });
+                        </script></body></html>"#,
+                    )
+                } else if first_line.contains("/drive/v1/files") {
+                    ("application/json", r#"{"files":[],"next_page_token":""}"#)
+                } else if first_line.contains("/v1/auth/signin/token") {
+                    (
+                        "application/json",
+                        r#"{"access_token":"sms-access-1","refresh_token":"sms-refresh-1","expires_in":7200}"#,
+                    )
+                } else if first_line.contains("GET /drive ") {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<!doctype html><html><body>
+                        <div class="aside"><div class="user-info">account</div></div>
+                        <div class="files-wrapper">drive</div>
+                        <script>
+                        localStorage.setItem('deviceid', 'wdi10.storageonlydeviceid0000000000000.tail');
+                        localStorage.setItem('credentials_sms-client-1', JSON.stringify({
+                          access_token: 'sms-access-1',
+                          refresh_token: 'sms-refresh-1',
+                          expires_in: 7200
+                        }));
+                        fetch('/v1/auth/signin/token', {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            'x-client-id': 'sms-client-1',
+                            'x-device-id': 'sms-wire-device-0123456789abcdef'
+                          },
+                          body: JSON.stringify({ client_id: 'sms-client-1' })
+                        }).then(() => fetch('/drive/v1/files', {
+                          headers: {
+                            'Authorization': 'Bearer sms-access-1',
+                            'x-client-id': 'sms-client-1',
+                            'x-device-id': 'sms-wire-device-0123456789abcdef',
+                            'x-captcha-token': 'sms-captcha-1'
+                          }
+                        }));
+                        </script></body></html>"#,
+                    )
+                } else {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<!doctype html><html><body>
+                        <div class="login-page"><div class="login-web"><iframe src="/auth-frame" width="400" height="500"></iframe></div></div>
+                        </body></html>"#,
+                    )
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+
+    let exe = chrome().unwrap();
+    let home = tempdir().unwrap();
+    let profile = Profile::open(home.path()).unwrap();
+    let (mut session, send) = SmsLoginSession::start(
+        &exe,
+        profile,
+        &url,
+        "+86 138-0013-8000",
+        LaunchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(send.cooldown_seconds, 59);
+
+    // Wrong code keeps the session alive for a retry.
+    assert_eq!(
+        session.submit_code("000000").await,
+        Err(SmsLoginError::CodeRejected)
+    );
+
+    let creds = session.submit_code("654321").await.unwrap();
+    session.close().await;
+    assert_eq!(creds.access_token, "sms-access-1");
+    assert_eq!(creds.refresh_token, "sms-refresh-1");
+    assert_eq!(creds.client_id, "sms-client-1");
+    assert_eq!(creds.device_id, "sms-wire-device-0123456789abcdef");
+    assert_eq!(creds.captcha_token.as_deref(), Some("sms-captcha-1"));
+    assert_eq!(creds.expires_in, Some(7200));
+
+    // Profile lock is released after session closes.
+    assert!(Profile::open(home.path()).is_ok());
+}
+
+#[tokio::test]
+#[ignore = "requires local Chrome with sandbox"]
+async fn sms_login_detects_captcha_verification_required() {
+    use download_manager_browser::{LaunchOptions, SmsLoginError, SmsLoginSession};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                if let Ok(1..) = stream.read(&mut buf) {
+                    let body = r#"<!doctype html><html><body>
+                    <div class="xluweb-login-panel">
+                      <input type="text" class="xlubase-login-input" placeholder="请输入手机号" value="">
+                      <input type="text" class="xlubase-login-input" placeholder="请输入验证码" value="">
+                      <span class="xlubase-login-content__code">获取验证码</span>
+                      <input type="checkbox" class="xlucommon-login-checkbox">
+                      <div id="shield-app"></div>
+                    </div>
+                    <script>
+                      document.querySelector('.xlubase-login-content__code').addEventListener('click', () => {
+                        const shield = document.getElementById('shield-app');
+                        shield.innerHTML = '<div style="width:200px;height:120px">请完成安全验证</div>';
+                      });
+                    </script></body></html>"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+        }
+    });
+
+    let exe = chrome().unwrap();
+    let home = tempdir().unwrap();
+    let profile = Profile::open(home.path()).unwrap();
+    let result =
+        SmsLoginSession::start(&exe, profile, &url, "13800138000", LaunchOptions::default()).await;
+    assert!(matches!(result, Err(SmsLoginError::VerificationRequired)));
+    // Profile lock is released on error.
+    assert!(Profile::open(home.path()).is_ok());
+}

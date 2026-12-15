@@ -62,7 +62,7 @@ docker compose -f /data/docker/4_torrent.yaml pull download_manager
 首次打开网页时，创建唯一的登录账号。先在 NAS 终端生成一次性设置码。
 
 ```sh
-docker exec download_manager /bin/busybox sh /entrypoint.sh setup-code
+docker exec download_manager /bin/sh /entrypoint.sh setup-code
 ```
 
 在网页填写设置码、用户名和密码。设置码有效期为 15 分钟，密码至少需要 12 个字符。保存后，网页显示登录表单。用户名和 Argon2id 密码哈希保存在 `/data/download_manager.sqlite3`。
@@ -137,10 +137,10 @@ docker compose -f /data/docker/4_torrent.yaml run --rm --no-deps download_manage
 
 ## 迅雷云盘设置（实验性）
 
-内置客户端用于把迅雷云盘中的普通文件下载到本地。只使用迅雷时可以留空百度设置。当前依赖非公开接口，自动更新访问令牌能否使用取决于登录会话。首次使用建议选一个只含测试文件的目录，保持两项回收设置关闭。
+内置客户端用于把迅雷云盘中的普通文件下载到本地。容器镜像内置无头 Chromium，可直接在 NAS 网页端完成迅雷官方手机号与短信验证码登录。只使用迅雷时可以留空百度设置。当前依赖非公开接口，自动更新访问令牌能否使用取决于登录会话。首次使用建议选一个只含测试文件的目录，保持两项回收设置关闭。
 
-1. 在「设置 → 迅雷云盘」填写 Refresh Token，点击「登录」。首次配置还需在高级登录设置中提供同一应用的 X-Client-Id。后续复用已保存的客户端标识。NAS 首次运行时生成独立的 32 位十六进制设备标识并保存在 SQLite，重启和退出后继续复用。升级会替换旧浏览器设备标识并清除对应的验证码令牌。
-2. 如果只有 Access Token，可以在高级登录设置中使用 Authorization 临时登录，允许保留 `Bearer ` 前缀。验证码令牌由服务自动管理。请勿分享登录信息、请求头、截图或数据库。更换账号请先退出。
+1. 推荐直接使用网页端「设置 → 迅雷云盘 → 手机短信登录」：输入 `+86` 手机号并点击「获取验证码」，容器内的无头 Chromium 会打开迅雷官方登录页并触发官方短信发送；收到短信后在网页端输入验证码并点击「验证并登录」，服务会自动捕获并核验官方网页会话（`access_token`、`refresh_token`、`client_id`、`device_id`）后保存到 SQLite 并关闭无头浏览器。手机号、短信码与令牌绝不写入日志，也不会回传给前端页面。详见 [docs/xunlei_web_login.md](docs/xunlei_web_login.md)。
+2. 如需手动提供令牌，可在「高级登录设置」中填写同一会话的 Refresh Token（首次手动配置需同时提供匹配的 X-Client-Id），或在只有 Access Token 时用 Authorization 临时登录（允许保留 `Bearer ` 前缀）。验证码令牌由服务自动管理。请勿分享登录信息、请求头、截图或数据库。更换账号请先退出。
 3. 填写云盘绝对路径和扫描间隔（默认 300 秒）并保存。例如监控 `/我的云盘/迅雷下载` 时，`/我的云盘/迅雷下载/子目录/a.txt` 会保存到配置的本地目录下的 `迅雷下载/子目录/a.txt`。两个网盘共用本地保存位置，建议使用不同的监控目录名，避免同名冲突。
 
 ### 自动续期（可选）

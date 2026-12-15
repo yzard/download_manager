@@ -16,14 +16,14 @@ if [ -n "${TZ:-}" ]; then
     fi
 fi
 
-if [ "$(/bin/busybox id -u)" -eq 0 ]; then
+if [ "$(id -u)" -eq 0 ]; then
     run_uid=${PUID:-1000}
     run_gid=${PGID:-1000}
     if ! [ "$run_uid" -gt 0 ] 2>/dev/null || ! [ "$run_gid" -ge 0 ] 2>/dev/null; then
         echo "PUID must be a positive UID and PGID must be a valid numeric GID." >&2
         exit 2
     fi
-    exec /bin/busybox chpst -u "$run_uid:$run_gid" /bin/busybox sh /entrypoint.sh "$@"
+    exec /sbin/su-exec "$run_uid:$run_gid" /bin/sh /entrypoint.sh "$@"
 fi
 
 case "${1:-}" in

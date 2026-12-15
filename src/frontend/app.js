@@ -34,6 +34,11 @@ const accountSetupForm = document.querySelector("#account-setup-form");
 const loginMessage = document.querySelector("#login-message");
 const passwordDialog = document.querySelector("#password-dialog");
 const passwordForm = document.querySelector("#password-form");
+const xunleiSmsPhone = document.querySelector("#xunlei-sms-phone");
+const xunleiSmsCode = document.querySelector("#xunlei-sms-code");
+const xunleiSmsSend = document.querySelector("#xunlei-sms-send");
+const xunleiSmsVerify = document.querySelector("#xunlei-sms-verify");
+const xunleiSmsStatus = document.querySelector("#xunlei-sms-status");
 let language = document.documentElement.lang;
 let general;
 let current;
@@ -43,6 +48,10 @@ let session;
 let sessionGeneration = 0;
 let renewAt = Infinity;
 let renewal;
+let smsBusy = false;
+let smsActive = false;
+let smsCooldownUntil = 0;
+let smsTimer;
 
 const themeStorageKey = "download-manager-theme";
 const themeChoices = ["system", "light", "dark"];
@@ -123,6 +132,7 @@ function applyLanguage(next) {
   }
   if (current) renderDownloads();
   if (dialog.open && current) renderCloudLogin();
+  renderSmsControls();
 }
 
 function showSession(next, message) {
@@ -255,7 +265,58 @@ document.querySelector("#logout").addEventListener("click", async () => {
   }
 });
 
-function resetSettingsForms() {
+function clearSmsCooldown() {
+  if (smsTimer) {
+    clearInterval(smsTimer);
+    smsTimer = undefined;
+  }
+  smsCooldownUntil = 0;
+}
+
+function setSmsStatus(key, kind = "") {
+  xunleiSmsStatus.dataset.kind = kind;
+  xunleiSmsStatus.setAttribute("role", kind === "error" ? "alert" : "status");
+  showMessage(xunleiSmsStatus, key);
+}
+
+function renderSmsControls() {
+  const remaining = Math.max(0, Math.ceil((smsCooldownUntil - Date.now()) / 1000));
+  if (remaining > 0) {
+    xunleiSmsSend.textContent = text("xunleiSmsResend").replace("{seconds}", String(remaining));
+  } else {
+    clearSmsCooldown();
+    xunleiSmsSend.textContent = text("xunleiSmsSend");
+  }
+  xunleiSmsPhone.disabled = smsBusy;
+  xunleiSmsCode.disabled = smsBusy;
+  xunleiSmsSend.disabled = smsBusy || remaining > 0;
+  xunleiSmsVerify.disabled = smsBusy || !smsActive;
+}
+
+function startSmsCooldown(seconds) {
+  clearSmsCooldown();
+  const duration = Math.max(1, Math.min(300, Number(seconds) || 60));
+  smsCooldownUntil = Date.now() + duration * 1000;
+  renderSmsControls();
+  smsTimer = setInterval(renderSmsControls, 500);
+}
+
+function resetSmsLogin(cancelServer = false) {
+  const wasActive = smsActive;
+  smsActive = false;
+  smsBusy = false;
+  clearSmsCooldown();
+  xunleiSmsPhone.value = "";
+  xunleiSmsCode.value = "";
+  setSmsStatus("", "");
+  renderSmsControls();
+  if (cancelServer && wasActive && session?.username) {
+    postJson("/api/v1/xunlei/sms-login/cancel", {}).catch(() => {});
+  }
+}
+
+function resetSettingsForms(cancelServer = false) {
+  resetSmsLogin(cancelServer);
   for (const settingsForm of [generalForm, ...Object.values(providers)]) {
     settingsForm.reset();
     const result = settingsForm.querySelector(".refresh-result");
@@ -280,7 +341,7 @@ function updateCredentialFields(provider, config) {
     for (const field of form.querySelectorAll('input[type="password"]')) field.required = !config.has_tokens;
     showMessage(form.querySelector("#settings-description"), config.has_tokens ? "keepTokens" : "enterTokens");
   } else {
-    form.querySelector("details").open = !config.has_client;
+    form.querySelector("details").open = false;
     showMessage(form.querySelector("#xunlei-description"), config.auto_refresh ? "xunleiSaved" : "xunleiSimple");
   }
 }
@@ -368,6 +429,7 @@ for (const [provider, form] of Object.entries(providers)) {
       if (provider === "xunlei") {
         form.elements.clear_refresh.checked = false;
         showMessage(form.querySelector(".refresh-result"), "");
+        resetSmsLogin(false);
       }
       updateCredentialFields(provider, current[provider]);
       downloadStatus.files = downloadStatus.files.filter((row) => row.provider !== provider);
@@ -431,11 +493,87 @@ for (const [provider, form] of Object.entries(providers)) {
   });
 }
 
+xunleiSmsPhone.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  xunleiSmsSend.click();
+});
+
+xunleiSmsCode.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  xunleiSmsVerify.click();
+});
+
+xunleiSmsSend.addEventListener("click", async () => {
+  if (smsBusy) return;
+  const phone = xunleiSmsPhone.value.trim();
+  if (!phone) {
+    setSmsStatus("xunleiSmsInvalidPhone", "error");
+    xunleiSmsPhone.focus();
+    return;
+  }
+  smsBusy = true;
+  setSmsStatus("xunleiSmsSending", "");
+  renderSmsControls();
+  try {
+    const response = await submitJson("/api/v1/xunlei/sms-login/send", { phone });
+    const data = await response.json();
+    smsActive = true;
+    startSmsCooldown(data.cooldown_seconds);
+    setSmsStatus("xunleiSmsSent", "success");
+    xunleiSmsCode.focus();
+  } catch (failure) {
+    setSmsStatus(text(failure.message) ? failure.message : "requestFailed", "error");
+  } finally {
+    smsBusy = false;
+    renderSmsControls();
+  }
+});
+
+xunleiSmsVerify.addEventListener("click", async () => {
+  if (smsBusy || !smsActive) return;
+  const code = xunleiSmsCode.value.trim();
+  if (!code) {
+    setSmsStatus("xunleiSmsInvalidCode", "error");
+    xunleiSmsCode.focus();
+    return;
+  }
+  smsBusy = true;
+  setSmsStatus("xunleiSmsVerifying", "");
+  renderSmsControls();
+  try {
+    const response = await submitJson("/api/v1/xunlei/sms-login/verify", { code });
+    current.xunlei = await response.json();
+    smsActive = false;
+    clearSmsCooldown();
+    xunleiSmsPhone.value = "";
+    xunleiSmsCode.value = "";
+    const queue = downloadStatus?.queues.find((entry) => entry.provider === "xunlei");
+    if (queue && !current.xunlei.setup_required) {
+      Object.assign(queue, { login_state: "checking", checked_at: null, phase: "checking" });
+    }
+    updateCredentialFields("xunlei", current.xunlei);
+    renderCloudLogin();
+    renderDownloads();
+    setSmsStatus("xunleiSmsVerified", "success");
+  } catch (failure) {
+    const key = text(failure.message) ? failure.message : "requestFailed";
+    if (!["xunleiSmsInvalidCode", "xunleiSmsCodeRejected"].includes(key)) {
+      smsActive = false;
+    }
+    setSmsStatus(key, "error");
+  } finally {
+    smsBusy = false;
+    renderSmsControls();
+  }
+});
+
 function setupRequired() {
   return Object.values(current).every((config) => config.setup_required);
 }
 
-dialog.addEventListener("close", resetSettingsForms);
+dialog.addEventListener("close", () => resetSettingsForms(true));
 
 document.querySelector("#open-password").addEventListener("click", () => {
   passwordForm.reset();
@@ -782,7 +920,7 @@ async function refresh() {
     const [baidu, xunlei, nextDownloads] = await Promise.all([response.json(), xunleiResponse.json(), downloadsResponse.json()]);
     if (generation !== sessionGeneration || passwordDialog.open) return;
     if (dialog.open) {
-      if (Object.values(providers).some((form) => form.querySelector(".primary").disabled)) return;
+      if (smsBusy || Object.values(providers).some((form) => form.querySelector(".primary").disabled)) return;
       downloadStatus = nextDownloads;
       for (const config of [baidu, xunlei]) {
         if (current[config.provider].has_tokens !== config.has_tokens) {

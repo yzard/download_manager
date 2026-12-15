@@ -133,6 +133,10 @@ impl Xunlei {
         }
     }
 
+    pub fn record_membership(&self, membership: Membership) {
+        self.membership.send_replace(membership);
+    }
+
     // The recovery check runs for every chunk. Avoid cloning credentials.
     pub(super) fn workers(&self, revision: u64) -> u8 {
         let settings = self.settings.borrow();

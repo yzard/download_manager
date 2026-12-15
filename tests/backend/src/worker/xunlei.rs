@@ -1292,3 +1292,159 @@ async fn web_login_push_authenticates_with_subpath_origin_and_logs_out() {
     assert!(recorded.lock().unwrap()[5].contains("POST /download_manager/api/v1/auth/logout "));
     server.abort();
 }
+
+#[tokio::test]
+async fn sms_login_manager_validates_inputs_and_handles_missing_session() {
+    use download_manager_browser::{LaunchOptions, SmsLoginError};
+
+    let home = tempfile::tempdir().unwrap();
+    let manager = super::web_login::XunleiSmsLoginManager::new(
+        home.path().to_path_buf(),
+        LaunchOptions::default(),
+    );
+    assert_eq!(
+        manager.send_code("12345").await,
+        Err(SmsLoginError::InvalidPhone)
+    );
+    assert_eq!(
+        manager.submit_code("abc").await,
+        Err(SmsLoginError::InvalidCode)
+    );
+    assert_eq!(
+        manager.submit_code("123456").await,
+        Err(SmsLoginError::SessionExpired)
+    );
+    manager.cancel().await;
+}
+
+#[tokio::test]
+async fn sms_login_routes_enforce_auth_csrf_and_strict_payloads() {
+    use download_manager_browser::{LaunchOptions, SmsLoginError};
+    use std::collections::BTreeMap;
+
+    assert!(
+        serde_json::from_value::<crate::XunleiSmsSendInput>(
+            json!({"phone":"13800138000","extra":1})
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<crate::XunleiSmsVerifyInput>(json!({"code":"123456","extra":1}))
+            .is_err()
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("routes.sqlite3");
+    let initial = Settings {
+        general: crate::settings::GeneralSettings::default(),
+        baidu: crate::settings::BaiduSettings::default(),
+        xunlei: XunleiSettings::default(),
+    };
+    let (settings, _) = watch::channel(initial);
+    let save_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let xunlei = Xunlei::new(settings.clone(), save_lock.clone(), &db);
+    let sms_login = super::web_login::XunleiSmsLoginManager::new(
+        home.path().to_path_buf(),
+        LaunchOptions::default(),
+    );
+    let state = crate::AppState {
+        xunlei,
+        xunlei_sms_login: sms_login,
+        settings,
+        base_url_from_env: true,
+        account_access: Arc::new(tokio::sync::RwLock::new(crate::auth::AccountAccess {
+            account: None,
+            reset_pending: false,
+        })),
+        save_lock,
+        downloads: Arc::new(BTreeMap::new()),
+    };
+    let hosts = crate::web_access::AllowedHosts::default()
+        .with_base_url("/download_manager")
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::app(state, hosts))
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let origin = format!("http://{addr}");
+    for (endpoint, body) in [
+        (
+            "/download_manager/api/v1/xunlei/sms-login/send",
+            json!({"phone":"13800138000"}),
+        ),
+        (
+            "/download_manager/api/v1/xunlei/sms-login/verify",
+            json!({"code":"123456"}),
+        ),
+        (
+            "/download_manager/api/v1/xunlei/sms-login/cancel",
+            json!({}),
+        ),
+    ] {
+        // Cross-origin POST is rejected with 403.
+        let forbidden = client
+            .post(format!("{origin}{endpoint}"))
+            .header("origin", "http://evil.invalid")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Same-origin unauthenticated POST is rejected with 401.
+        let unauth = client
+            .post(format!("{origin}{endpoint}"))
+            .header("origin", &origin)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let payload: Value = unauth.json().await.unwrap();
+        assert_eq!(payload["error"], "loginRequired");
+    }
+
+    // Verify sanitized status/key mappings for every SMS login error class.
+    for (err, expected_status) in [
+        (
+            SmsLoginError::InvalidPhone,
+            axum::http::StatusCode::BAD_REQUEST,
+        ),
+        (
+            SmsLoginError::InvalidCode,
+            axum::http::StatusCode::BAD_REQUEST,
+        ),
+        (
+            SmsLoginError::SessionExpired,
+            axum::http::StatusCode::CONFLICT,
+        ),
+        (SmsLoginError::ProfileBusy, axum::http::StatusCode::CONFLICT),
+        (
+            SmsLoginError::RateLimited,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (
+            SmsLoginError::BrowserUnavailable,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            SmsLoginError::VerificationRequired,
+            axum::http::StatusCode::BAD_GATEWAY,
+        ),
+        (
+            SmsLoginError::CodeRejected,
+            axum::http::StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let mapped = crate::sms_error_response(err);
+        assert_eq!(mapped.0, expected_status);
+        assert_eq!(mapped.1, err.error_key());
+    }
+
+    server.abort();
+}

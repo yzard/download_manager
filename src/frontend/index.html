@@ -207,13 +207,32 @@
         <fieldset class="settings-section">
           <legend><span data-text="xunlei">迅雷云盘</span></legend>
           <p class="help" id="xunlei-membership" role="status"></p>
-          <label class="field">Refresh Token <input class="mono" name="refresh_token" type="password" maxlength="4096" aria-describedby="xunlei-description"></label>
-          <p class="help" id="xunlei-description"></p>
+          <div id="xunlei-sms-login" class="sms-login">
+            <h3 class="subsection-title sms-title" data-text="xunleiSmsTitle">手机短信登录</h3>
+            <p class="help" data-text="xunleiSmsHelp">输入手机号获取迅雷官方短信验证码，再填写验证码完成登录。登录由容器内无头浏览器执行，凭据仅保存在本机。</p>
+            <div class="sms-row">
+              <label class="field sms-field">
+                <span data-text="xunleiSmsPhone">手机号（+86）</span>
+                <input id="xunlei-sms-phone" class="mono" type="tel" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="20" placeholder="13800138000">
+              </label>
+              <button id="xunlei-sms-send" type="button" data-text="xunleiSmsSend">获取验证码</button>
+            </div>
+            <div class="sms-row">
+              <label class="field sms-field">
+                <span data-text="xunleiSmsCode">短信验证码</span>
+                <input id="xunlei-sms-code" class="mono" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" maxlength="8" placeholder="6位验证码">
+              </label>
+              <button id="xunlei-sms-verify" class="sms-submit" type="button" data-text="xunleiSmsVerify">验证并登录</button>
+            </div>
+            <p id="xunlei-sms-status" class="sms-status help" role="status"></p>
+          </div>
           <p class="refresh-result help" role="status"></p>
           <p class="help" id="xunlei-renew-status" role="status"></p>
           <details id="xunlei-advanced">
             <summary data-text="xunleiAdvanced">高级登录设置</summary>
-            <p class="help" data-text="xunleiHelp">首次配置只需提供与刷新令牌匹配的 X-Client-Id。NAS 自动生成并保存自己的设备标识。</p>
+            <label class="field">Refresh Token <input class="mono" name="refresh_token" type="password" maxlength="4096" aria-describedby="xunlei-description"></label>
+            <p class="help" id="xunlei-description"></p>
+            <p class="help" data-text="xunleiHelp">首次手动配置只需提供与刷新令牌匹配的 X-Client-Id。NAS 自动生成并保存自己的设备标识。</p>
             <label class="field">X-Client-Id <input class="mono" name="client_id" type="password" maxlength="4096"></label>
             <label class="field">Authorization <input class="mono" name="access_token" type="password" maxlength="4096"></label>
             <p class="help" data-text="xunleiBearerHelp">仅临时登录时填 Access Token。更换登录信息时请同时更新 Refresh Token。</p>

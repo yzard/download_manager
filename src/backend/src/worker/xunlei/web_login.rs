@@ -5,16 +5,142 @@ use crate::{
     storage,
 };
 use download_manager_browser::{
-    CapturedCredentials, Profile, SITE, State, check, chrome, ensure_and_capture, login_and_capture,
+    CapturedCredentials, LaunchOptions, Profile, SITE, SmsLoginError, SmsLoginSession,
+    SmsSendResult, State, check_with_options, chrome, ensure_and_capture_with_options,
+    login_and_capture_with_options, normalize_phone, normalize_sms_code,
 };
 use std::{
     env,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::{Mutex, watch};
+use tokio::{
+    sync::{Mutex, watch},
+    time::Instant,
+};
+
+const SMS_LOGIN_TTL: Duration = Duration::from_secs(300);
+
+struct ActiveSmsLogin {
+    session: SmsLoginSession,
+    expires_at: Instant,
+    generation: u64,
+}
+
+/// Manages at most one active headless Chrome SMS login session in memory.
+/// Never persists or logs phone numbers, SMS codes, or captured tokens.
+#[derive(Clone)]
+pub struct XunleiSmsLoginManager {
+    state: Arc<Mutex<Option<ActiveSmsLogin>>>,
+    generation: Arc<AtomicU64>,
+    home: PathBuf,
+    launch_options: LaunchOptions,
+    site_url: String,
+}
+
+impl XunleiSmsLoginManager {
+    pub fn new(home: PathBuf, launch_options: LaunchOptions) -> Self {
+        Self {
+            state: Arc::default(),
+            generation: Arc::new(AtomicU64::new(0)),
+            home,
+            launch_options,
+            site_url: SITE.to_owned(),
+        }
+    }
+
+    pub async fn send_code(&self, phone: &str) -> Result<SmsSendResult, SmsLoginError> {
+        let normalized = normalize_phone(phone)?;
+        let exe = chrome().map_err(|_| SmsLoginError::BrowserUnavailable)?;
+        let mut guard = self.state.lock().await;
+        if let Some(previous) = guard.take() {
+            previous.session.close().await;
+        }
+        let profile = Profile::open(&self.home).map_err(|_| SmsLoginError::ProfileBusy)?;
+        let (session, result) = SmsLoginSession::start(
+            &exe,
+            profile,
+            &self.site_url,
+            &normalized,
+            self.launch_options,
+        )
+        .await?;
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let expires_at = Instant::now() + SMS_LOGIN_TTL;
+        *guard = Some(ActiveSmsLogin {
+            session,
+            expires_at,
+            generation,
+        });
+        drop(guard);
+
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires_at).await;
+            let expired = {
+                let mut guard = state.lock().await;
+                if guard
+                    .as_ref()
+                    .is_some_and(|active| active.generation == generation)
+                {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(active) = expired {
+                active.session.close().await;
+            }
+        });
+
+        Ok(result)
+    }
+
+    pub async fn submit_code(&self, code: &str) -> Result<CapturedCredentials, SmsLoginError> {
+        let normalized = normalize_sms_code(code)?;
+        let mut guard = self.state.lock().await;
+        let Some(active) = guard.as_mut() else {
+            return Err(SmsLoginError::SessionExpired);
+        };
+        if Instant::now() >= active.expires_at {
+            if let Some(expired) = guard.take() {
+                expired.session.close().await;
+            }
+            return Err(SmsLoginError::SessionExpired);
+        }
+        match active.session.submit_code(&normalized).await {
+            Ok(credentials) => {
+                if let Some(done) = guard.take() {
+                    done.session.close().await;
+                }
+                Ok(credentials)
+            }
+            Err(err) => {
+                if !err.keeps_session()
+                    && let Some(failed) = guard.take()
+                {
+                    failed.session.close().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn cancel(&self) {
+        let active = {
+            let mut guard = self.state.lock().await;
+            guard.take()
+        };
+        if let Some(active) = active {
+            active.session.close().await;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -86,7 +212,11 @@ impl Options {
     }
 }
 
-pub async fn run(args: &[String], default_database: &Path) -> io::Result<()> {
+pub async fn run(
+    args: &[String],
+    default_database: &Path,
+    launch_options: LaunchOptions,
+) -> io::Result<()> {
     let options = Options::parse(args, default_database)?;
     let exe = chrome().map_err(io::Error::other)?;
     let profile = match &options.profile {
@@ -100,7 +230,7 @@ pub async fn run(args: &[String], default_database: &Path) -> io::Result<()> {
 
     match options.mode {
         Mode::Check => {
-            match check(&exe, &profile, SITE)
+            match check_with_options(&exe, &profile, SITE, launch_options)
                 .await
                 .map_err(io::Error::other)?
             {
@@ -116,9 +246,9 @@ pub async fn run(args: &[String], default_database: &Path) -> io::Result<()> {
         }
         Mode::Ensure | Mode::Login => {
             let outcome = if options.mode == Mode::Ensure {
-                ensure_and_capture(&exe, &profile, SITE).await
+                ensure_and_capture_with_options(&exe, &profile, SITE, launch_options).await
             } else {
-                login_and_capture(&exe, &profile, SITE).await
+                login_and_capture_with_options(&exe, &profile, SITE, launch_options).await
             }
             .map_err(io::Error::other)?;
 

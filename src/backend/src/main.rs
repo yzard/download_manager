@@ -23,7 +23,7 @@ use std::{
     collections::BTreeMap,
     env,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use storage::accounts;
@@ -36,7 +36,7 @@ use web_access::RequestSecurity;
 use worker::{
     Download, DownloadProvider, QueueAction, QueueError, QueueRequest, WorkerHandle,
     baidu::Baidu,
-    xunlei::{Membership, Xunlei},
+    xunlei::{Membership, Xunlei, web_login::XunleiSmsLoginManager},
 };
 
 const DATABASE: &str = "/data/download_manager.sqlite3";
@@ -44,6 +44,7 @@ const DATABASE: &str = "/data/download_manager.sqlite3";
 #[derive(Clone)]
 struct AppState {
     xunlei: Xunlei,
+    xunlei_sms_login: XunleiSmsLoginManager,
     settings: watch::Sender<Settings>,
     base_url_from_env: bool,
     account_access: Arc<RwLock<auth::AccountAccess>>,
@@ -432,10 +433,12 @@ async fn setup_account(
 }
 
 async fn logout(
+    State(state): State<AppState>,
     Extension(security): Extension<RequestSecurity>,
     headers: HeaderMap,
     _body: Bytes,
 ) -> Result<(StatusCode, HeaderMap), AppError> {
+    state.xunlei_sms_login.cancel().await;
     let refresh = CookieKind::Refresh.read(&headers, security.secure, &security.base_url);
     let access = CookieKind::Access.read(&headers, security.secure, &security.base_url);
     if refresh.is_some() || access.is_some() {
@@ -725,6 +728,7 @@ async fn logout_xunlei(
     session: Session,
     Json(()): Json<()>,
 ) -> Result<StatusCode, AppError> {
+    state.xunlei_sms_login.cancel().await;
     let guard = state.save_lock.clone().lock_owned().await;
     session.require_active().await?;
     let mut config = state.settings.borrow().xunlei.clone();
@@ -775,6 +779,98 @@ struct XunleiWebLoginInput {
     captcha_token: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XunleiSmsSendInput {
+    phone: String,
+}
+
+#[derive(Serialize)]
+struct XunleiSmsSendView {
+    status: &'static str,
+    cooldown_seconds: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XunleiSmsVerifyInput {
+    code: String,
+}
+
+fn sms_error_response(error: download_manager_browser::SmsLoginError) -> AppError {
+    use download_manager_browser::SmsLoginError;
+    let status = match error {
+        SmsLoginError::InvalidPhone | SmsLoginError::InvalidCode => StatusCode::BAD_REQUEST,
+        SmsLoginError::SessionExpired | SmsLoginError::ProfileBusy => StatusCode::CONFLICT,
+        SmsLoginError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        SmsLoginError::BrowserUnavailable | SmsLoginError::BrowserLaunchFailed => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        SmsLoginError::PageLoadFailed
+        | SmsLoginError::VerificationRequired
+        | SmsLoginError::CodeRejected
+        | SmsLoginError::SendCodeFailed
+        | SmsLoginError::LoginFailed
+        | SmsLoginError::CredentialsMissing
+        | SmsLoginError::Timeout => StatusCode::BAD_GATEWAY,
+    };
+    AppError(status, error.error_key())
+}
+
+async fn commit_web_login(
+    state: &AppState,
+    session: Session,
+    previous: XunleiSettings,
+    mut settings: XunleiSettings,
+    source: &'static str,
+) -> Result<Json<XunleiView>, AppError> {
+    if settings.refresh_token.is_empty() {
+        return Err(AppError(StatusCode::BAD_REQUEST, "invalidXunleiTokens"));
+    }
+    settings
+        .validate_credentials()
+        .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
+    let verified = state
+        .xunlei
+        .login_web_session(&previous, &mut settings)
+        .await
+        .map_err(|failure| {
+            eprintln!(
+                "xunlei {source} failed: access_token_verified={} refresh_verified=false error_class={}",
+                failure.access_token_verified, failure.error_key
+            );
+            let status = match failure.error_key {
+                "downloadChanged" => StatusCode::CONFLICT,
+                "invalidXunleiTokens" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            AppError(status, failure.error_key)
+        })?;
+    let guard = state.save_lock.clone().lock_owned().await;
+    session.require_active().await?;
+    if state.settings.borrow().xunlei != previous {
+        return Err(AppError(StatusCode::CONFLICT, "downloadChanged"));
+    }
+    let view = xunlei_view(&settings, verified.membership);
+    let membership = verified.membership;
+    let xunlei = state.xunlei.clone();
+    let settings_tx = state.settings.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        storage::save_xunlei(Path::new(DATABASE), &settings).map_err(save_error)?;
+        xunlei.record_membership(membership);
+        settings_tx.send_modify(|current| current.xunlei = settings);
+        Ok::<_, AppError>(())
+    })
+    .await
+    .map_err(save_error)??;
+    eprintln!(
+        "xunlei {source} succeeded: access_token_verified={} refresh_verified=true member_active={}",
+        verified.access_token_verified, verified.membership.active
+    );
+    Ok(Json(view))
+}
+
 async fn web_login_xunlei(
     State(state): State<AppState>,
     session: Session,
@@ -791,49 +887,64 @@ async fn web_login_xunlei(
         captcha,
         None,
     );
-    if settings.refresh_token.is_empty() {
-        return Err(AppError(StatusCode::BAD_REQUEST, "invalidXunleiTokens"));
-    }
-    settings
-        .validate_credentials()
-        .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
-    let verified = state
-        .xunlei
-        .login_web_session(&previous, &mut settings)
-        .await
-        .map_err(|failure| {
+    commit_web_login(&state, session, previous, settings, "web-login").await
+}
+
+async fn send_xunlei_sms_login(
+    State(state): State<AppState>,
+    _session: Session,
+    Json(input): Json<XunleiSmsSendInput>,
+) -> Result<Json<XunleiSmsSendView>, AppError> {
+    match state.xunlei_sms_login.send_code(&input.phone).await {
+        Ok(result) => {
             eprintln!(
-                "xunlei web-login failed: access_token_verified={} refresh_verified=false error_class={}",
-                failure.access_token_verified, failure.error_key
+                "xunlei sms-login: send_code succeeded cooldown_seconds={}",
+                result.cooldown_seconds
             );
-            let status = match failure.error_key {
-                "downloadChanged" => StatusCode::CONFLICT,
-                "invalidXunleiTokens" => StatusCode::BAD_REQUEST,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            AppError(status, failure.error_key)
-        })?;
-    let guard = state.save_lock.clone().lock_owned().await;
-    session.require_active().await?;
-    if state.settings.borrow().xunlei != previous {
-        return Err(AppError(StatusCode::CONFLICT, "downloadChanged"));
+            Ok(Json(XunleiSmsSendView {
+                status: "code_sent",
+                cooldown_seconds: result.cooldown_seconds,
+            }))
+        }
+        Err(error) => {
+            eprintln!(
+                "xunlei sms-login: send_code failed error_class={}",
+                error.error_key()
+            );
+            Err(sms_error_response(error))
+        }
     }
-    let view = xunlei_view(&settings, verified.membership);
-    tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        storage::save_xunlei(Path::new(DATABASE), &settings).map_err(save_error)?;
-        state
-            .settings
-            .send_modify(|current| current.xunlei = settings);
-        Ok::<_, AppError>(())
-    })
-    .await
-    .map_err(save_error)??;
-    eprintln!(
-        "xunlei web-login succeeded: access_token_verified={} refresh_verified=true member_active={}",
-        verified.access_token_verified, verified.membership.active
-    );
-    Ok(Json(view))
+}
+
+async fn verify_xunlei_sms_login(
+    State(state): State<AppState>,
+    session: Session,
+    Json(input): Json<XunleiSmsVerifyInput>,
+) -> Result<Json<XunleiView>, AppError> {
+    let captured = state
+        .xunlei_sms_login
+        .submit_code(&input.code)
+        .await
+        .map_err(|error| {
+            eprintln!(
+                "xunlei sms-login: verify_code failed error_class={}",
+                error.error_key()
+            );
+            sms_error_response(error)
+        })?;
+    let previous = state.settings.borrow().xunlei.clone();
+    let now = auth::now().map_err(save_error)?;
+    let settings = worker::xunlei::web_login::candidate_from_captured(&previous, &captured, now);
+    commit_web_login(&state, session, previous, settings, "sms-login").await
+}
+
+async fn cancel_xunlei_sms_login(
+    State(state): State<AppState>,
+    _session: Session,
+    _body: Bytes,
+) -> StatusCode {
+    state.xunlei_sms_login.cancel().await;
+    StatusCode::NO_CONTENT
 }
 
 async fn save_xunlei_settings(
@@ -1010,6 +1121,15 @@ fn app(state: AppState, web_access: web_access::AllowedHosts) -> Router {
         .route("/api/v1/xunlei/settings", post(xunlei_settings))
         .route("/api/v1/xunlei/save-settings", post(save_xunlei_settings))
         .route("/api/v1/xunlei/web-login", post(web_login_xunlei))
+        .route("/api/v1/xunlei/sms-login/send", post(send_xunlei_sms_login))
+        .route(
+            "/api/v1/xunlei/sms-login/verify",
+            post(verify_xunlei_sms_login),
+        )
+        .route(
+            "/api/v1/xunlei/sms-login/cancel",
+            post(cancel_xunlei_sms_login),
+        )
         .route("/api/v1/baidu/logout", post(logout_baidu))
         .route("/api/v1/xunlei/logout", post(logout_xunlei))
         .route("/api/v1/baidu/settings", post(baidu_settings))
@@ -1047,15 +1167,26 @@ fn app(state: AppState, web_access: web_access::AllowedHosts) -> Router {
         .with_state(state)
 }
 
+fn browser_launch_options() -> download_manager_browser::LaunchOptions {
+    let from_env = env::var("CHROMIUM_NO_SANDBOX")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+    let in_container = cfg!(target_os = "linux") && Path::new("/.dockerenv").exists();
+    download_manager_browser::LaunchOptions {
+        no_sandbox: from_env || in_container,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    let launch_options = browser_launch_options();
     match args.as_slice() {
         [] => {}
         [command] if command == "import-baidu" => return import_baidu(),
         [command] if command == "setup-code" => return setup_code(),
         [command, rest @ ..] if command == "xunlei-web-login" => {
-            return worker::xunlei::web_login::run(rest, Path::new(DATABASE)).await;
+            return worker::xunlei::web_login::run(rest, Path::new(DATABASE), launch_options).await;
         }
         _ => {
             return Err(io::Error::other(
@@ -1099,8 +1230,13 @@ async fn main() -> io::Result<()> {
     let xunlei_provider = Xunlei::new(settings.clone(), save_lock.clone(), Path::new(DATABASE));
     let maintenance = tokio::spawn(xunlei_provider.clone().maintain());
     let (xunlei, xl_worker) = worker::spawn(xunlei_provider.clone(), updates);
+    let browser_home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/config"));
+    let xunlei_sms_login = XunleiSmsLoginManager::new(browser_home, launch_options);
     let state = AppState {
         xunlei: xunlei_provider,
+        xunlei_sms_login: xunlei_sms_login.clone(),
         settings,
         base_url_from_env,
         account_access: Arc::new(RwLock::new(account_access)),
@@ -1118,6 +1254,7 @@ async fn main() -> io::Result<()> {
             tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
         })
         .await;
+    xunlei_sms_login.cancel().await;
     maintenance.abort();
     xl_worker.abort();
     worker.abort();

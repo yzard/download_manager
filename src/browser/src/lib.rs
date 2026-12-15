@@ -26,6 +26,13 @@ use std::{
 use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
+pub mod sms_login;
+
+pub use sms_login::{
+    LaunchOptions, SmsLoginError, SmsLoginSession, SmsSendResult, normalize_phone,
+    normalize_sms_code,
+};
+
 pub const SITE: &str = "https://pan.xunlei.com/";
 const LOGIN_SELECTOR: &str = ".login-page .login-wrap, .login-web iframe";
 const DRIVE_SELECTOR: &str = ".files-wrapper, .files-list, .pan-wrapper-content";
@@ -33,7 +40,7 @@ const ACCOUNT_SELECTOR: &str = ".aside .user-info, .aside-inner .user-info, .use
 const MAX_FIELD_LEN: usize = 4096;
 const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(600);
 const HEADLESS_TIMEOUT: Duration = Duration::from_secs(45);
-const NETWORK_HEADER_GRACE: Duration = Duration::from_secs(3);
+pub(crate) const NETWORK_HEADER_GRACE: Duration = Duration::from_secs(3);
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
@@ -198,13 +205,14 @@ fn is_xunlei_api_host(host: &str) -> bool {
         host,
         "pan.xunlei.com"
             | "api-pan.xunlei.com"
+            | "i.xunlei.com"
             | "xluser-ssl.xunlei.com"
             | "xluser2-ssl.xunlei.com"
             | "xluser3-ssl.xunlei.com"
     )
 }
 
-fn allowed_api_url(raw: &str, test_origin: Option<&str>) -> Option<Url> {
+pub(crate) fn allowed_api_url(raw: &str, test_origin: Option<&str>) -> Option<Url> {
     let parsed = Url::parse(raw).ok()?;
     if let Some(origin) = test_origin {
         let allowed = Url::parse(origin).ok()?;
@@ -221,14 +229,18 @@ fn allowed_api_url(raw: &str, test_origin: Option<&str>) -> Option<Url> {
 }
 
 #[derive(Clone, Copy)]
-enum AuthEndpoint {
+pub(crate) enum AuthEndpoint {
     Token,
     Captcha,
 }
 
-fn classify_endpoint(url: &Url) -> Option<AuthEndpoint> {
+pub(crate) fn classify_endpoint(url: &Url) -> Option<AuthEndpoint> {
     let path = url.path();
-    if path.ends_with("/v1/auth/signin/token") || path.ends_with("/v1/auth/token") {
+    if path.ends_with("/v1/auth/signin/token")
+        || path.ends_with("/v1/auth/token")
+        || path.ends_with("/v1/auth/oauth2/token")
+        || path.ends_with("/v1/auth/signin")
+    {
         Some(AuthEndpoint::Token)
     } else if path.ends_with("/v1/shield/captcha/init") {
         Some(AuthEndpoint::Captcha)
@@ -238,7 +250,7 @@ fn classify_endpoint(url: &Url) -> Option<AuthEndpoint> {
 }
 
 #[derive(Default)]
-struct CaptureBuffer {
+pub(crate) struct CaptureBuffer {
     auth_access_token: Option<String>,
     auth_refresh_token: Option<String>,
     auth_expires_in: Option<i64>,
@@ -354,11 +366,11 @@ impl CaptureBuffer {
         }
     }
 
-    fn has_network_device_id(&self) -> bool {
+    pub(crate) fn has_network_device_id(&self) -> bool {
         self.network_device_id.is_some()
     }
 
-    fn build(&self) -> Option<CapturedCredentials> {
+    pub(crate) fn build(&self) -> Option<CapturedCredentials> {
         let access_token = self
             .auth_access_token
             .clone()
@@ -394,7 +406,7 @@ impl CaptureBuffer {
     }
 }
 
-fn state_expression(origin: &str) -> String {
+pub(crate) fn state_expression(origin: &str) -> String {
     format!(
         r#"(() => {{
       if (location.origin !== '{origin}') return 0;
@@ -405,7 +417,7 @@ fn state_expression(origin: &str) -> String {
     )
 }
 
-fn storage_expression(origin: &str) -> String {
+pub(crate) fn storage_expression(origin: &str) -> String {
     format!(
         r#"(() => {{
       if (location.origin !== '{origin}') return null;
@@ -454,7 +466,7 @@ fn storage_expression(origin: &str) -> String {
     )
 }
 
-async fn attach_network_capture(
+pub(crate) async fn attach_network_capture(
     page: &Page,
     buffer: Arc<Mutex<CaptureBuffer>>,
     test_origin: Option<String>,
@@ -560,7 +572,11 @@ async fn attach_network_capture(
     Ok(vec![req_task, resp_task, done_task])
 }
 
-async fn read_storage(page: &Page, storage_expr: &str, buffer: &Arc<Mutex<CaptureBuffer>>) {
+pub(crate) async fn read_storage(
+    page: &Page,
+    storage_expr: &str,
+    buffer: &Arc<Mutex<CaptureBuffer>>,
+) {
     if let Ok(Ok(eval)) = timeout(
         Duration::from_secs(6),
         page.evaluate_expression(storage_expr),
@@ -573,7 +589,7 @@ async fn read_storage(page: &Page, storage_expr: &str, buffer: &Arc<Mutex<Captur
     }
 }
 
-async fn poll_state(page: &Page, state_expr: &str) -> Result<u8> {
+pub(crate) async fn poll_state(page: &Page, state_expr: &str) -> Result<u8> {
     match timeout(
         Duration::from_secs(12),
         page.evaluate_expression(state_expr),
@@ -626,72 +642,71 @@ async fn observe(
     let mut last = 0u8;
     let mut drive_since: Option<Instant> = None;
 
-    let outcome = loop {
-        for _ in 0..max_polls {
-            sleep(Duration::from_millis(500)).await;
-            let value = poll_state(&page, &state_expr).await?;
-            if value == 1 && last == 1 && !interactive {
-                break;
-            }
-            if value == 2 && last == 2 {
-                if !capture_credentials {
-                    for task in tasks {
-                        task.abort();
-                    }
-                    return Ok(CaptureOutcome {
-                        state: State::DriveVisible,
-                        credentials: None,
-                    });
-                }
-                let first_seen = *drive_since.get_or_insert_with(Instant::now);
-                read_storage(&page, &storage_expr, &buffer).await;
-                let (built, has_net_device) = {
-                    let guard = buffer.lock().unwrap_or_else(|e| e.into_inner());
-                    (guard.build(), guard.has_network_device_id())
-                };
-                if let Some(credentials) = built
-                    && (has_net_device || first_seen.elapsed() >= NETWORK_HEADER_GRACE)
-                {
-                    for task in tasks {
-                        task.abort();
-                    }
-                    return Ok(CaptureOutcome {
-                        state: State::DriveVisible,
-                        credentials: Some(credentials),
-                    });
-                }
-                if !interactive && first_seen.elapsed() >= Duration::from_secs(10) {
-                    let credentials = buffer.lock().unwrap_or_else(|e| e.into_inner()).build();
-                    for task in tasks {
-                        task.abort();
-                    }
-                    return Ok(CaptureOutcome {
-                        state: State::DriveVisible,
-                        credentials,
-                    });
-                }
-            } else {
-                drive_since = None;
-            }
-            last = value;
+    for _ in 0..max_polls {
+        sleep(Duration::from_millis(500)).await;
+        let value = poll_state(&page, &state_expr).await?;
+        if value == 1 && last == 1 && !interactive {
+            break;
         }
-        break if last == 1 {
-            CaptureOutcome {
-                state: State::LoginRequired,
-                credentials: None,
+        if value == 2 && last == 2 {
+            if !capture_credentials {
+                for task in tasks {
+                    task.abort();
+                }
+                return Ok(CaptureOutcome {
+                    state: State::DriveVisible,
+                    credentials: None,
+                });
             }
-        } else if drive_since.is_some() {
-            let credentials = buffer.lock().unwrap_or_else(|e| e.into_inner()).build();
-            CaptureOutcome {
-                state: State::DriveVisible,
-                credentials,
+            let first_seen = *drive_since.get_or_insert_with(Instant::now);
+            read_storage(&page, &storage_expr, &buffer).await;
+            let (built, has_net_device) = {
+                let guard = buffer.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.build(), guard.has_network_device_id())
+            };
+            if let Some(credentials) = built
+                && (has_net_device || first_seen.elapsed() >= NETWORK_HEADER_GRACE)
+            {
+                for task in tasks {
+                    task.abort();
+                }
+                return Ok(CaptureOutcome {
+                    state: State::DriveVisible,
+                    credentials: Some(credentials),
+                });
+            }
+            if !interactive && first_seen.elapsed() >= Duration::from_secs(10) {
+                let credentials = buffer.lock().unwrap_or_else(|e| e.into_inner()).build();
+                for task in tasks {
+                    task.abort();
+                }
+                return Ok(CaptureOutcome {
+                    state: State::DriveVisible,
+                    credentials,
+                });
             }
         } else {
-            CaptureOutcome {
-                state: State::Unknown,
-                credentials: None,
-            }
-        };
+            drive_since = None;
+        }
+        last = value;
+    }
+
+    let outcome = if last == 1 {
+        CaptureOutcome {
+            state: State::LoginRequired,
+            credentials: None,
+        }
+    } else if drive_since.is_some() {
+        let credentials = buffer.lock().unwrap_or_else(|e| e.into_inner()).build();
+        CaptureOutcome {
+            state: State::DriveVisible,
+            credentials,
+        }
+    } else {
+        CaptureOutcome {
+            state: State::Unknown,
+            credentials: None,
+        }
     };
 
     for task in tasks {
@@ -700,21 +715,12 @@ async fn observe(
     Ok(outcome)
 }
 
-async fn run_browser(
+pub(crate) fn build_browser_config(
     exe: &Path,
     profile: &Profile,
-    url: &str,
     headless: bool,
-    capture_credentials: bool,
-    interactive: bool,
-) -> Result<CaptureOutcome> {
-    if !headless
-        && cfg!(target_os = "linux")
-        && env::var_os("DISPLAY").is_none()
-        && env::var_os("WAYLAND_DISPLAY").is_none()
-    {
-        return Err("交互式网页登录需要图形桌面环境");
-    }
+    options: LaunchOptions,
+) -> Result<BrowserConfig> {
     let mut builder = BrowserConfig::builder()
         .chrome_executable(exe)
         .user_data_dir(profile.path())
@@ -730,11 +736,38 @@ async fn run_browser(
         .respect_https_errors()
         .port(0);
     builder = if headless {
-        builder.new_headless_mode()
+        builder.new_headless_mode().args([
+            "window-size=1280,900",
+            "lang=zh-CN",
+            "disable-dev-shm-usage",
+            "disable-gpu",
+        ])
     } else {
         builder.with_head()
     };
-    let config = builder.build().map_err(|_| "浏览器配置错误")?;
+    if options.no_sandbox {
+        builder = builder.no_sandbox();
+    }
+    builder.build().map_err(|_| "浏览器配置错误")
+}
+
+async fn run_browser(
+    exe: &Path,
+    profile: &Profile,
+    url: &str,
+    headless: bool,
+    capture_credentials: bool,
+    interactive: bool,
+    options: LaunchOptions,
+) -> Result<CaptureOutcome> {
+    if !headless
+        && cfg!(target_os = "linux")
+        && env::var_os("DISPLAY").is_none()
+        && env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        return Err("交互式网页登录需要图形桌面环境");
+    }
+    let config = build_browser_config(exe, profile, headless, options)?;
     let (mut browser, mut handler) = Browser::launch(config).await.map_err(|_| {
         if headless {
             "无法启动无头浏览器，请检查沙箱和配置目录是否可用"
@@ -770,25 +803,54 @@ async fn run_browser(
 
 /// Check page layout state in headless Chrome without reading credentials.
 pub async fn check(exe: &Path, profile: &Profile, url: &str) -> Result<State> {
-    Ok(run_browser(exe, profile, url, true, false, false)
+    check_with_options(exe, profile, url, LaunchOptions::default()).await
+}
+
+pub async fn check_with_options(
+    exe: &Path,
+    profile: &Profile,
+    url: &str,
+    options: LaunchOptions,
+) -> Result<State> {
+    Ok(run_browser(exe, profile, url, true, false, false, options)
         .await?
         .state)
 }
 
 /// Inspect an existing Chrome profile in headless mode and capture web-session credentials via CDP.
 pub async fn capture_headless(exe: &Path, profile: &Profile, url: &str) -> Result<CaptureOutcome> {
-    run_browser(exe, profile, url, true, true, false).await
+    capture_headless_with_options(exe, profile, url, LaunchOptions::default()).await
+}
+
+pub async fn capture_headless_with_options(
+    exe: &Path,
+    profile: &Profile,
+    url: &str,
+    options: LaunchOptions,
+) -> Result<CaptureOutcome> {
+    run_browser(exe, profile, url, true, true, false, options).await
 }
 
 /// Open visible Chrome with CDP attached so the user can complete official Xunlei login directly.
 /// If the user closes Chrome right after login completes, falls back to one headless CDP capture pass.
 pub async fn login_and_capture(exe: &Path, profile: &Profile, url: &str) -> Result<CaptureOutcome> {
+    login_and_capture_with_options(exe, profile, url, LaunchOptions::default()).await
+}
+
+pub async fn login_and_capture_with_options(
+    exe: &Path,
+    profile: &Profile,
+    url: &str,
+    options: LaunchOptions,
+) -> Result<CaptureOutcome> {
     eprintln!(
         "请在打开的迅雷官方网页中完成登录（包括手机号和短信验证码）。切勿将验证码或令牌粘贴到聊天或日志中；云盘加载完成后程序将自动捕获会话并关闭窗口。"
     );
-    match run_browser(exe, profile, url, false, true, true).await {
+    match run_browser(exe, profile, url, false, true, true, options).await {
         Ok(outcome) if outcome.credentials.is_some() => Ok(outcome),
-        Ok(_) | Err("浏览器控制连接已断开") => capture_headless(exe, profile, url).await,
+        Ok(_) | Err("浏览器控制连接已断开") => {
+            capture_headless_with_options(exe, profile, url, options).await
+        }
         Err(err) => Err(err),
     }
 }
@@ -800,12 +862,21 @@ pub async fn ensure_and_capture(
     profile: &Profile,
     url: &str,
 ) -> Result<CaptureOutcome> {
-    let first = capture_headless(exe, profile, url).await?;
+    ensure_and_capture_with_options(exe, profile, url, LaunchOptions::default()).await
+}
+
+pub async fn ensure_and_capture_with_options(
+    exe: &Path,
+    profile: &Profile,
+    url: &str,
+    options: LaunchOptions,
+) -> Result<CaptureOutcome> {
+    let first = capture_headless_with_options(exe, profile, url, options).await?;
     if first.state == State::DriveVisible && first.credentials.is_some() {
         return Ok(first);
     }
     if first.state == State::Unknown {
         return Ok(first);
     }
-    login_and_capture(exe, profile, url).await
+    login_and_capture_with_options(exe, profile, url, options).await
 }
