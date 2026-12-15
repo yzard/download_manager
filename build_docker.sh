@@ -26,12 +26,12 @@ case "$#:${1:-}" in
         ;;
     1:--image) printf '%s\n' "$image" ;;
     1:--publish)
-        exec docker buildx build --file docker/Dockerfile --platform linux/amd64,linux/arm64 \
+        exec docker buildx build --file docker/Dockerfile --platform linux/amd64 \
             --label "$source_label" --label "$version_label" --tag "$image" --tag "$latest" --push .
         ;;
     3:--publish-platform)
         case "$2" in
-            linux/amd64|linux/arm64) ;;
+            linux/amd64) ;;
             *) echo "Unsupported publish platform: $2" >&2; exit 2 ;;
         esac
         exec docker buildx build --file docker/Dockerfile --platform "$2" --metadata-file "$3" \

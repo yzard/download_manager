@@ -4,9 +4,9 @@ Download Manager 提供 Rust API 和 JavaScript 页面，显示下载文件、�
 
 ## 构建和发布
 
-`VERSION` 保存 Download Manager 的镜像版本。每次发布前递增版本号，再把改动连同版本号一起推到 `main`。GitHub Actions 发布 AMD64 和 ARM64 镜像，并验证版本 tag 和 `latest` 指向同一个镜像摘要。BaiduPCS-Go 的版本在 Dockerfile 中独立管理。
+`VERSION` 保存 Download Manager 的镜像版本。每次发布前递增版本号，再把改动连同版本号一起推到 `main`。GitHub Actions 仅发布 Linux AMD64 镜像，并验证版本 tag 和 `latest` 指向同一个镜像摘要。BaiduPCS-Go 的版本在 Dockerfile 中独立管理。
 
-运行 `./build_docker.sh` 在本地构建并打两个 tag。运行 `./build_docker.sh --publish` 可以手动发布，需要先登录 GHCR。NAS 可拉取 `ghcr.io/yzard/download_manager:latest`，也可以指定版本 tag，例如 `ghcr.io/yzard/download_manager:4.0.3`。
+运行 `./build_docker.sh` 在本地构建并打两个 tag。运行 `./build_docker.sh --publish` 可以手动发布 Linux AMD64 镜像，需要先登录 GHCR。NAS 可拉取 `ghcr.io/yzard/download_manager:latest`，也可以指定版本 tag，例如 `ghcr.io/yzard/download_manager:4.0.3`。
 
 ## 本地开发
 
