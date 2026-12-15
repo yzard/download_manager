@@ -1594,3 +1594,140 @@ fn docker_entrypoint_restores_home_after_su_exec() {
         "HOME=/config|DM_HOME="
     );
 }
+
+#[test]
+fn auth_diagnostic_classifies_drive_captcha_details_without_raw_text() {
+    let missing_client = api::auth_diagnostic(
+        "drive",
+        400,
+        &json!({
+            "error": "captcha_invalid",
+            "error_code": 9,
+            "error_description": "验证码无效",
+            "error_details": [
+                {"detail": "no client info found"},
+                {"message": "secret-raw-text-should-never-appear"}
+            ]
+        }),
+    );
+    assert_eq!(
+        missing_client,
+        "xunlei auth failed stage=drive http=400 error_code=9 error=captcha_invalid reason=client_info_missing"
+    );
+
+    let empty_captcha = api::auth_diagnostic(
+        "drive",
+        400,
+        &json!({
+            "error": "captcha_invalid",
+            "error_code": 9,
+            "error_details": [{"detail": "captcha_token is empty"}]
+        }),
+    );
+    assert_eq!(
+        empty_captcha,
+        "xunlei auth failed stage=drive http=400 error_code=9 error=captcha_invalid reason=captcha_empty"
+    );
+}
+
+#[tokio::test]
+async fn captcha_falls_back_to_browser_refresher_when_direct_init_lacks_client_info() {
+    use download_manager_browser::CaptchaRefreshError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let files_url = format!("{base}/drive/v1/files");
+    let app = Router::new().fallback(|request: Request| async move {
+        if request.uri().path() == "/shield/captcha/init" {
+            return Json(json!({
+                "captcha_token": "direct-without-client-info",
+                "expires_in": 300
+            }))
+            .into_response();
+        }
+        let token = request
+            .headers()
+            .get("x-captcha-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if token == "browser-drive-captcha" {
+            return Json(page(vec![entry()])).into_response();
+        }
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "captcha_invalid",
+                "error_code": 9,
+                "error_description": "验证码无效",
+                "error_details": [{"detail": "no client info found"}]
+            })),
+        )
+            .into_response()
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let db = dir.path().join("browser_captcha.sqlite3");
+    let initial = Settings {
+        baidu: Default::default(),
+        general: Default::default(),
+        xunlei: credentials(),
+    };
+    let (settings, _) = watch::channel(initial);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let refresher_calls = calls.clone();
+    let mut provider = Xunlei::new(settings.clone(), Arc::default(), &db).with_captcha_refresher(
+        Arc::new(move |cfg| {
+            assert_eq!(cfg.client_id, "client");
+            assert_eq!(cfg.device_id, "device");
+            assert_eq!(cfg.access_token, "original");
+            refresher_calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok("browser-drive-captcha".to_owned()) })
+        }),
+    );
+    provider.user_api = base.clone();
+
+    let client = reqwest::Client::new();
+    let data = provider
+        .get(&client, client.get(&files_url), 0)
+        .await
+        .unwrap();
+    assert_eq!(data["files"].as_array().unwrap().len(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        settings.borrow().xunlei.captcha_token,
+        "browser-drive-captcha"
+    );
+    assert_eq!(
+        crate::storage::load_xunlei(&db).unwrap().captcha_token,
+        "browser-drive-captcha"
+    );
+
+    // Verify error mapping for transient vs auth errors from browser refresher.
+    for (browser_err, expected_reason) in [
+        (CaptchaRefreshError::ProfileBusy, FailureReason::Network),
+        (CaptchaRefreshError::Timeout, FailureReason::Timeout),
+        (
+            CaptchaRefreshError::VerificationRequired,
+            FailureReason::LoginRequired,
+        ),
+        (
+            CaptchaRefreshError::LoginRequired,
+            FailureReason::LoginRequired,
+        ),
+    ] {
+        let (tx, _) = watch::channel(Settings {
+            baidu: Default::default(),
+            general: Default::default(),
+            xunlei: credentials(),
+        });
+        let mut p = Xunlei::new(tx, Arc::default(), &dir.path().join("err.sqlite3"))
+            .with_captcha_refresher(Arc::new(move |_| Box::pin(async move { Err(browser_err) })));
+        p.user_api = base.clone();
+        let err = p.get(&client, client.get(&files_url), 0).await.unwrap_err();
+        assert_eq!(FailureReason::from(&err), expected_reason);
+    }
+
+    server.abort();
+}

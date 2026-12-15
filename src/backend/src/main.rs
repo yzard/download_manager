@@ -1227,10 +1227,11 @@ async fn main() -> io::Result<()> {
     let (settings, updates) = watch::channel(initial);
     let (baidu, worker) = worker::spawn(Baidu, updates.clone());
     let save_lock = Arc::new(Mutex::new(()));
-    let xunlei_provider = Xunlei::new(settings.clone(), save_lock.clone(), Path::new(DATABASE));
+    let browser_home = worker::xunlei::web_login::resolve_browser_home();
+    let xunlei_provider = Xunlei::new(settings.clone(), save_lock.clone(), Path::new(DATABASE))
+        .with_browser_captcha(browser_home.clone(), launch_options);
     let maintenance = tokio::spawn(xunlei_provider.clone().maintain());
     let (xunlei, xl_worker) = worker::spawn(xunlei_provider.clone(), updates);
-    let browser_home = worker::xunlei::web_login::resolve_browser_home();
     let xunlei_sms_login = XunleiSmsLoginManager::new(browser_home, launch_options);
     let state = AppState {
         xunlei: xunlei_provider,

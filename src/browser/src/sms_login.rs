@@ -6,7 +6,7 @@
 //! SMS verification codes, tokens, or raw provider messages.
 
 use crate::{
-    AuthEndpoint, CaptureBuffer, CapturedCredentials, NETWORK_HEADER_GRACE, Profile, ProfileError,
+    AuthEndpoint, CaptureBuffer, CapturedCredentials, DRIVE_CAPTCHA_GRACE, Profile, ProfileError,
     allowed_api_url, attach_network_capture, build_browser_config, classify_endpoint, poll_state,
     read_storage, state_expression, storage_expression,
 };
@@ -755,12 +755,17 @@ impl SmsLoginSession {
             if page_state == 2 {
                 let first_seen = *drive_since.get_or_insert_with(Instant::now);
                 read_storage(&self.page, &storage_expr, &self.buffer).await;
-                let (built, has_net_device) = {
+                let (built, has_net_device, has_drive_captcha) = {
                     let guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-                    (guard.build(), guard.has_network_device_id())
+                    (
+                        guard.build(),
+                        guard.has_network_device_id(),
+                        guard.has_drive_captcha(),
+                    )
                 };
                 if let Some(credentials) = built
-                    && (has_net_device || first_seen.elapsed() >= NETWORK_HEADER_GRACE)
+                    && ((has_net_device && has_drive_captcha)
+                        || first_seen.elapsed() >= DRIVE_CAPTCHA_GRACE)
                 {
                     return Ok(credentials);
                 }

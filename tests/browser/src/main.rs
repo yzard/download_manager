@@ -195,6 +195,11 @@ async fn cdp_captures_network_and_storage_credentials() {
                         "application/json",
                         r#"{"access_token":"net-access-1","refresh_token":"net-refresh-1","expires_in":7200}"#,
                     )
+                } else if first_line.contains("/v1/shield/captcha/init") {
+                    (
+                        "application/json",
+                        r#"{"captcha_token":"iframe-login-captcha-should-not-win","expires_in":300}"#,
+                    )
                 } else if first_line.contains("/drive/v1/files") {
                     ("application/json", r#"{"files":[],"next_page_token":""}"#)
                 } else {
@@ -357,6 +362,7 @@ async fn sms_login_end_to_end_via_iframe_and_wrong_code_retry() {
                             note.textContent = '';
                             note.classList.remove('is-show');
                             sent = true;
+                            fetch('/v1/shield/captcha/init', { method: 'POST', body: '{}' }).catch(() => {});
                             sendBtn.textContent = '59秒后重新获取';
                             sendBtn.classList.add('is-disabled');
                             sendBtn.setAttribute('aria-disabled', 'true');
@@ -370,6 +376,11 @@ async fn sms_login_end_to_end_via_iframe_and_wrong_code_retry() {
                             window.top.location.assign('/drive');
                           });
                         </script></body></html>"#,
+                    )
+                } else if first_line.contains("/v1/shield/captcha/init") {
+                    (
+                        "application/json",
+                        r#"{"captcha_token":"iframe-login-captcha-should-not-win","expires_in":300}"#,
                     )
                 } else if first_line.contains("/drive/v1/files") {
                     ("application/json", r#"{"files":[],"next_page_token":""}"#)
@@ -390,6 +401,10 @@ async fn sms_login_end_to_end_via_iframe_and_wrong_code_retry() {
                           access_token: 'sms-access-1',
                           refresh_token: 'sms-refresh-1',
                           expires_in: 7200
+                        }));
+                        localStorage.setItem('captcha_sms-client-1', JSON.stringify({
+                          token: 'sms-storage-captcha-1',
+                          expires_at: '2099-01-01T00:00:00.000Z'
                         }));
                         fetch('/v1/auth/signin/token', {
                           method: 'POST',
@@ -507,5 +522,181 @@ async fn sms_login_detects_captcha_verification_required() {
         SmsLoginSession::start(&exe, profile, &url, "13800138000", LaunchOptions::default()).await;
     assert!(matches!(result, Err(SmsLoginError::VerificationRequired)));
     // Profile lock is released on error.
+    assert!(Profile::open(home.path()).is_ok());
+}
+
+#[test]
+fn captcha_refresh_error_mapping_and_reasons() {
+    use download_manager_browser::{CaptchaRefreshError, ProfileError};
+    assert_eq!(
+        CaptchaRefreshError::from(ProfileError::Busy),
+        CaptchaRefreshError::ProfileBusy
+    );
+    assert_eq!(CaptchaRefreshError::ProfileBusy.reason(), "profile_busy");
+    assert_eq!(
+        CaptchaRefreshError::VerificationRequired.reason(),
+        "verification_required"
+    );
+    assert_eq!(
+        CaptchaRefreshError::LoginRequired.reason(),
+        "login_required"
+    );
+    for err in [
+        ProfileError::InvalidPath,
+        ProfileError::CreateFailed,
+        ProfileError::OpenFailed,
+        ProfileError::InspectFailed,
+        ProfileError::InvalidPermissions,
+        ProfileError::LockFailed,
+    ] {
+        assert_eq!(
+            CaptchaRefreshError::from(err),
+            CaptchaRefreshError::ProfileUnavailable
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local Chrome with sandbox"]
+async fn browser_captcha_refresh_syncs_access_token_without_refresh_token() {
+    use download_manager_browser::{
+        BrowserCaptchaRequest, CaptchaRefreshError, LaunchOptions,
+        refresh_drive_captcha_with_options,
+    };
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+    };
+
+    let observed_storage = Arc::new(Mutex::new(None::<String>));
+    let mode = Arc::new(Mutex::new("ok"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server_storage = observed_storage.clone();
+    let server_mode = mode.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let server_storage = server_storage.clone();
+            let server_mode = server_mode.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let current_mode = *server_mode.lock().unwrap();
+                let (content_type, body) = if first_line.contains("/report") {
+                    if let Some((_, body_part)) = req.split_once("\r\n\r\n") {
+                        *server_storage.lock().unwrap() = Some(body_part.to_owned());
+                    }
+                    ("application/json", r#"{"ok":true}"#)
+                } else if first_line.contains("/v1/shield/captcha/init") {
+                    if current_mode == "challenge" {
+                        (
+                            "application/json",
+                            r#"{"url":"https://verify.example/challenge"}"#,
+                        )
+                    } else {
+                        (
+                            "application/json",
+                            r#"{"captcha_token":"fresh-browser-drive-captcha","expires_in":300}"#,
+                        )
+                    }
+                } else if first_line.contains("/drive/v1/files") {
+                    ("application/json", r#"{"files":[],"next_page_token":""}"#)
+                } else if current_mode == "login_required" {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<!doctype html><html><body>
+                        <div class="login-page"><div class="login-wrap">login</div></div>
+                        </body></html>"#,
+                    )
+                } else {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<!doctype html><html><body>
+                        <div class="aside"><div class="user-info">account</div></div>
+                        <div class="files-wrapper">drive</div>
+                        <script>
+                        const cred = localStorage.getItem('credentials_web-cid-1');
+                        const staleCaptcha = localStorage.getItem('captcha_web-cid-1');
+                        fetch('/report', {
+                          method: 'POST',
+                          body: JSON.stringify({ cred: cred ? JSON.parse(cred) : null, staleCaptcha })
+                        });
+                        fetch('/v1/shield/captcha/init', { method: 'POST', body: '{}' })
+                          .then(r => r.json())
+                          .then(d => {
+                            if (!d.captcha_token) return;
+                            return fetch('/drive/v1/files', {
+                              headers: {
+                                'Authorization': 'Bearer synced-access-2',
+                                'x-client-id': 'web-cid-1',
+                                'x-device-id': 'web-dev-1',
+                                'x-captcha-token': d.captcha_token
+                              }
+                            });
+                          });
+                        </script></body></html>"#,
+                    )
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+
+    let exe = chrome().unwrap();
+    let home = tempdir().unwrap();
+
+    // Happy path: syncs access_token with empty refresh_token, removes stale captcha, captures fresh token.
+    let profile = Profile::open(home.path()).unwrap();
+    let req = BrowserCaptchaRequest {
+        url: &url,
+        client_id: "web-cid-1",
+        device_id: "web-dev-1",
+        access_token: "synced-access-2",
+        expires_in: Some(3600),
+    };
+    let token = refresh_drive_captcha_with_options(&exe, &profile, &req, LaunchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(token, "fresh-browser-drive-captcha");
+    drop(profile);
+
+    let report: serde_json::Value =
+        serde_json::from_str(observed_storage.lock().unwrap().as_deref().unwrap()).unwrap();
+    assert_eq!(report["cred"]["access_token"], "synced-access-2");
+    assert_eq!(report["cred"]["refresh_token"], "");
+    assert_eq!(report["cred"]["expires_in"], 3600);
+    assert!(report["staleCaptcha"].is_null());
+
+    // Verification challenge is detected without bypassing it.
+    *mode.lock().unwrap() = "challenge";
+    let profile = Profile::open(home.path()).unwrap();
+    let err = refresh_drive_captcha_with_options(&exe, &profile, &req, LaunchOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err, CaptchaRefreshError::VerificationRequired);
+    drop(profile);
+
+    // Login page is reported as LoginRequired.
+    *mode.lock().unwrap() = "login_required";
+    let profile = Profile::open(home.path()).unwrap();
+    let err = refresh_drive_captcha_with_options(&exe, &profile, &req, LaunchOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err, CaptchaRefreshError::LoginRequired);
+    drop(profile);
+
     assert!(Profile::open(home.path()).is_ok());
 }

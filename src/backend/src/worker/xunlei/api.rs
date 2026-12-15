@@ -91,19 +91,29 @@ pub(super) async fn read(request: RequestBuilder) -> Result<Value, ReadError> {
         }
     };
     let status = response.status();
-    let data = if response.url().path().ends_with("/user/me") {
+    let is_account = response.url().path().ends_with("/user/me");
+    let data = if is_account {
         auth_json("account", response).await
     } else {
         response.json::<Value>().await.unwrap_or(Value::Null)
     };
     let code = auth_code(&data);
     if code == Some(9) || data["error"] == "captcha_invalid" {
+        if !is_account {
+            eprintln!("{}", auth_diagnostic("drive", status.as_u16(), &data));
+        }
         return Err(ReadError::Captcha);
     }
     if status == 401 || matches!(code, Some(4122 | 4121 | 10 | 16)) {
+        if !is_account {
+            eprintln!("{}", auth_diagnostic("drive", status.as_u16(), &data));
+        }
         return Err(ReadError::Expired);
     }
     if status == 403 {
+        if !is_account {
+            eprintln!("{}", auth_diagnostic("drive", status.as_u16(), &data));
+        }
         return Err(ReadError::Other(super::login::login_required()));
     }
     if !status.is_success() {
@@ -164,7 +174,20 @@ pub(super) fn auth_diagnostic(stage: &'static str, http: u16, data: &Value) -> S
         .find_map(|key| data[*key].as_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let reason = if description.contains("expired") || description.contains("过期") {
+    let detail = data["error_details"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find_map(|item| item["detail"].as_str())
+                .map(str::to_ascii_lowercase)
+        })
+        .unwrap_or_default();
+    let reason = if detail.contains("no client info found") {
+        "client_info_missing"
+    } else if detail.contains("captcha_token is empty") {
+        "captcha_empty"
+    } else if description.contains("expired") || description.contains("过期") {
         "expired"
     } else if description.contains("revoked") || description.contains("撤销") {
         "revoked"

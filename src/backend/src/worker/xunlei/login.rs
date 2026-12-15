@@ -5,15 +5,29 @@ use crate::{
     storage,
     worker::FailureReason,
 };
+use download_manager_browser::{
+    BrowserCaptchaRequest, CaptchaRefreshError, LaunchOptions, Profile, SITE, chrome,
+    refresh_drive_captcha_with_options,
+};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    future::Future,
     io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 use tokio::sync::{Mutex, watch};
+
+pub(super) type BrowserCaptchaRefresher = Arc<
+    dyn Fn(
+            XunleiSettings,
+        ) -> Pin<Box<dyn Future<Output = Result<String, CaptchaRefreshError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub struct Xunlei {
@@ -24,6 +38,7 @@ pub struct Xunlei {
     database: PathBuf,
     pub(super) user_api: String,
     pub(super) membership: watch::Sender<Membership>,
+    captcha_refresher: Option<BrowserCaptchaRefresher>,
 }
 
 #[derive(Deserialize)]
@@ -121,7 +136,43 @@ impl Xunlei {
             failure: watch::channel(None).0,
             membership: watch::channel(Membership::default()).0,
             user_api: "https://xluser-ssl.xunlei.com/v1".into(),
+            captcha_refresher: None,
         }
+    }
+
+    pub fn with_browser_captcha(mut self, home: PathBuf, launch_options: LaunchOptions) -> Self {
+        self.captcha_refresher = Some(Arc::new(move |config: XunleiSettings| {
+            let home = home.clone();
+            Box::pin(async move {
+                let exe = chrome().map_err(|_| CaptchaRefreshError::BrowserUnavailable)?;
+                let profile = Profile::open(&home).map_err(|err| {
+                    eprintln!(
+                        "xunlei auth failed stage=captcha_browser reason={}",
+                        err.reason()
+                    );
+                    CaptchaRefreshError::from(err)
+                })?;
+                let expires_in = config
+                    .expires_at
+                    .and_then(|at| auth::now().ok().map(|now| at - now))
+                    .filter(|&secs| secs > 0);
+                let req = BrowserCaptchaRequest {
+                    url: SITE,
+                    client_id: &config.client_id,
+                    device_id: &config.device_id,
+                    access_token: &config.access_token,
+                    expires_in,
+                };
+                refresh_drive_captcha_with_options(&exe, &profile, &req, launch_options).await
+            })
+        }));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_captcha_refresher(mut self, refresher: BrowserCaptchaRefresher) -> Self {
+        self.captcha_refresher = Some(refresher);
+        self
     }
 
     pub fn membership(&self, revision: u64) -> Membership {
@@ -538,58 +589,116 @@ impl Xunlei {
         let mut config = self.latest(previous.auth_version)?;
         let account = config.account_id.as_deref().ok_or_else(login_required)?;
         let refresh = config.captcha_token == previous.captcha_token;
-        if refresh {
-            let built = request
-                .try_clone()
-                .ok_or_else(invalid)?
-                .build()
-                .map_err(api::network)?;
-            if built.method() != reqwest::Method::GET {
-                return Err(invalid());
-            }
-            let mut url = built.url().clone();
-            url.set_query(None);
-            url.set_fragment(None);
-            let response = client
-                .post(format!("{}/shield/captcha/init", self.user_api))
-                .json(&serde_json::json!({
-                    "action":format!("GET:{url}"),
-                    "captcha_token":config.captcha_token,
-                    "client_id":config.client_id,
-                    "device_id":config.device_id,
-                    "meta":{"user_id":account}
-                }))
-                .send()
+        if !refresh {
+            self.latest(config.auth_version)?;
+            return api::read(api::captcha(request, &config)?.bearer_auth(&config.access_token))
                 .await
-                .map_err(api::network)?;
-            let status = response.status();
-            let data = api::auth_json("captcha", response).await;
-            if !status.is_success() || api::failed(&data) {
-                return Err(login_required());
-            }
-            if ["url", "error_url"]
-                .iter()
-                .any(|key| !data[*key].is_null() && data[*key] != "")
-            {
-                eprintln!("xunlei auth failed stage=captcha reason=verification_required");
-                return Err(login_required());
-            }
-            config.captcha_token = data["captcha_token"]
+                .map_err(api::ReadError::into_io);
+        }
+
+        let built = request
+            .try_clone()
+            .ok_or_else(invalid)?
+            .build()
+            .map_err(api::network)?;
+        if built.method() != reqwest::Method::GET {
+            return Err(invalid());
+        }
+        let mut url = built.url().clone();
+        url.set_query(None);
+        url.set_fragment(None);
+
+        let fallback_request = request.try_clone().ok_or_else(invalid)?;
+        let response = client
+            .post(format!("{}/shield/captcha/init", self.user_api))
+            .json(&serde_json::json!({
+                "action":format!("GET:{url}"),
+                "captcha_token":config.captcha_token,
+                "client_id":config.client_id,
+                "device_id":config.device_id,
+                "meta":{"user_id":account}
+            }))
+            .send()
+            .await
+            .map_err(api::network)?;
+        let status = response.status();
+        let data = api::auth_json("captcha", response).await;
+        if ["url", "error_url"]
+            .iter()
+            .any(|key| !data[*key].is_null() && data[*key] != "")
+        {
+            eprintln!("xunlei auth failed stage=captcha reason=verification_required");
+            return Err(login_required());
+        }
+        if status.is_success()
+            && !api::failed(&data)
+            && let Some(token) = data["captcha_token"]
                 .as_str()
                 .filter(|token| !token.is_empty() && *token != previous.captcha_token)
-                .ok_or_else(login_required)?
-                .to_owned();
-            config.validate().map_err(|_| login_required())?;
+        {
+            config.captcha_token = token.to_owned();
+            if config.validate().is_ok() {
+                self.latest(config.auth_version)?;
+                match api::read(api::captcha(request, &config)?.bearer_auth(&config.access_token))
+                    .await
+                {
+                    Ok(data) => {
+                        self.persist(config).await?;
+                        eprintln!("xunlei: captcha renewed");
+                        return Ok(data);
+                    }
+                    Err(api::ReadError::Captcha) => {}
+                    Err(err) => return Err(err.into_io()),
+                }
+            }
         }
-        self.latest(config.auth_version)?;
-        let data = api::read(api::captcha(request, &config)?.bearer_auth(&config.access_token))
-            .await
-            .map_err(api::ReadError::into_io)?;
-        if refresh {
-            self.persist(config).await?;
-            eprintln!("xunlei: captcha renewed");
+
+        if let Some(refresher) = &self.captcha_refresher {
+            let mut browser_config = self.latest(previous.auth_version)?;
+            match refresher(browser_config.clone()).await {
+                Ok(token) if !token.is_empty() && token != previous.captcha_token => {
+                    browser_config.captcha_token = token;
+                    browser_config.validate().map_err(|_| login_required())?;
+                    self.latest(browser_config.auth_version)?;
+                    let data = api::read(
+                        api::captcha(fallback_request, &browser_config)?
+                            .bearer_auth(&browser_config.access_token),
+                    )
+                    .await
+                    .map_err(api::ReadError::into_io)?;
+                    self.persist(browser_config).await?;
+                    eprintln!("xunlei: captcha renewed via=browser");
+                    return Ok(data);
+                }
+                Ok(_) => {
+                    eprintln!("xunlei auth failed stage=captcha_browser reason=unchanged_token");
+                    return Err(io::Error::other(FailureReason::Network));
+                }
+                Err(
+                    err @ (CaptchaRefreshError::LoginRequired
+                    | CaptchaRefreshError::VerificationRequired),
+                ) => {
+                    eprintln!(
+                        "xunlei auth failed stage=captcha_browser reason={}",
+                        err.reason()
+                    );
+                    return Err(login_required());
+                }
+                Err(CaptchaRefreshError::Timeout) => {
+                    eprintln!("xunlei auth failed stage=captcha_browser reason=timeout");
+                    return Err(io::Error::other(FailureReason::Timeout));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "xunlei auth failed stage=captcha_browser reason={}",
+                        err.reason()
+                    );
+                    return Err(io::Error::other(FailureReason::Network));
+                }
+            }
         }
-        Ok(data)
+
+        Err(login_required())
     }
 
     pub(super) async fn account(&self, client: &Client, revision: u64) -> io::Result<String> {

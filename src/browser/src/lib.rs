@@ -5,9 +5,12 @@
 use base64::Engine;
 use chromiumoxide::{
     browser::{Browser, BrowserConfig},
-    cdp::browser_protocol::network::{
-        EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams,
-        RequestId,
+    cdp::browser_protocol::{
+        network::{
+            EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived,
+            GetResponseBodyParams, RequestId,
+        },
+        page::AddScriptToEvaluateOnNewDocumentParams,
     },
     page::Page,
 };
@@ -40,7 +43,8 @@ const ACCOUNT_SELECTOR: &str = ".aside .user-info, .aside-inner .user-info, .use
 const MAX_FIELD_LEN: usize = 4096;
 const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(600);
 const HEADLESS_TIMEOUT: Duration = Duration::from_secs(45);
-pub(crate) const NETWORK_HEADER_GRACE: Duration = Duration::from_secs(3);
+pub(crate) const DRIVE_CAPTCHA_GRACE: Duration = Duration::from_secs(8);
+const CAPTCHA_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
@@ -302,12 +306,29 @@ pub(crate) fn classify_endpoint(url: &Url) -> Option<AuthEndpoint> {
     }
 }
 
+pub(crate) fn is_drive_api_url(url: &Url, test_origin: Option<&str>) -> bool {
+    if !url.path().starts_with("/drive/") {
+        return false;
+    }
+    if test_origin.is_some() {
+        return true;
+    }
+    url.host_str() == Some("api-pan.xunlei.com")
+}
+
+fn is_login_iframe_url(url: &Url) -> bool {
+    url.host_str() == Some("i.xunlei.com")
+}
+
 #[derive(Default)]
 pub(crate) struct CaptureBuffer {
     auth_access_token: Option<String>,
     auth_refresh_token: Option<String>,
     auth_expires_in: Option<i64>,
     header_access_token: Option<String>,
+    drive_client_id: Option<String>,
+    drive_device_id: Option<String>,
+    drive_captcha_token: Option<String>,
     network_client_id: Option<String>,
     body_client_id: Option<String>,
     network_device_id: Option<String>,
@@ -337,24 +358,37 @@ struct StorageSnapshot {
 }
 
 impl CaptureBuffer {
-    fn record_request_headers(&mut self, headers: &Value) {
+    fn record_request_headers(&mut self, url: &Url, headers: &Value, test_origin: Option<&str>) {
+        if is_login_iframe_url(url) {
+            return;
+        }
         let Some(map) = headers.as_object() else {
             return;
         };
+        let is_drive = is_drive_api_url(url, test_origin);
         for (name, value) in map {
             let Some(text) = value.as_str() else {
                 continue;
             };
             if name.eq_ignore_ascii_case("x-client-id") {
                 if let Some(id) = clean_token(Some(text)) {
+                    if is_drive {
+                        self.drive_client_id = Some(id.clone());
+                    }
                     self.network_client_id = Some(id);
                 }
             } else if name.eq_ignore_ascii_case("x-device-id") {
                 if let Some(id) = clean_token(Some(text)) {
+                    if is_drive {
+                        self.drive_device_id = Some(id.clone());
+                    }
                     self.network_device_id = Some(id);
                 }
             } else if name.eq_ignore_ascii_case("x-captcha-token") {
                 if let Some(token) = clean_token(Some(text)) {
+                    if is_drive {
+                        self.drive_captcha_token = Some(token.clone());
+                    }
                     self.network_captcha_token = Some(token);
                 }
             } else if name.eq_ignore_ascii_case("authorization")
@@ -420,7 +454,11 @@ impl CaptureBuffer {
     }
 
     pub(crate) fn has_network_device_id(&self) -> bool {
-        self.network_device_id.is_some()
+        self.drive_device_id.is_some() || self.network_device_id.is_some()
+    }
+
+    pub(crate) fn has_drive_captcha(&self) -> bool {
+        self.drive_captcha_token.is_some()
     }
 
     pub(crate) fn build(&self) -> Option<CapturedCredentials> {
@@ -434,18 +472,21 @@ impl CaptureBuffer {
             .clone()
             .or_else(|| self.storage_refresh_token.clone())?;
         let client_id = self
-            .network_client_id
+            .drive_client_id
             .clone()
             .or_else(|| self.storage_client_id.clone())
+            .or_else(|| self.network_client_id.clone())
             .or_else(|| self.body_client_id.clone())?;
         let device_id = self
-            .network_device_id
+            .drive_device_id
             .clone()
+            .or_else(|| self.network_device_id.clone())
             .or_else(|| self.storage_device_id.clone())?;
         let captcha_token = self
-            .network_captcha_token
+            .drive_captcha_token
             .clone()
-            .or_else(|| self.storage_captcha_token.clone());
+            .or_else(|| self.storage_captcha_token.clone())
+            .or_else(|| self.network_captcha_token.clone());
         let expires_in = self.auth_expires_in.or(self.storage_expires_in);
         let credentials = CapturedCredentials {
             access_token,
@@ -497,7 +538,7 @@ pub(crate) fn storage_expression(origin: &str) -> String {
       if (best) {{
         for (let i = 0; i < localStorage.length; i++) {{
           const k = localStorage.key(i);
-          if (!k || !k.startsWith('captcha_' + best.client_id + '.')) continue;
+          if (!k || (k !== 'captcha_' + best.client_id && !k.startsWith('captcha_' + best.client_id + '.'))) continue;
           try {{
             const parsed = JSON.parse(localStorage.getItem(k) || 'null');
             if (parsed && typeof parsed.token === 'string' && parsed.token) {{
@@ -538,7 +579,11 @@ pub(crate) async fn attach_network_capture(
                 continue;
             };
             let mut guard = req_buf.lock().unwrap_or_else(|e| e.into_inner());
-            guard.record_request_headers(event.request.headers.inner());
+            guard.record_request_headers(
+                &url,
+                event.request.headers.inner(),
+                req_origin.as_deref(),
+            );
             if matches!(classify_endpoint(&url), Some(AuthEndpoint::Token))
                 && let Some(entries) = &event.request.post_data_entries
             {
@@ -713,12 +758,17 @@ async fn observe(
             }
             let first_seen = *drive_since.get_or_insert_with(Instant::now);
             read_storage(&page, &storage_expr, &buffer).await;
-            let (built, has_net_device) = {
+            let (built, has_net_device, has_drive_captcha) = {
                 let guard = buffer.lock().unwrap_or_else(|e| e.into_inner());
-                (guard.build(), guard.has_network_device_id())
+                (
+                    guard.build(),
+                    guard.has_network_device_id(),
+                    guard.has_drive_captcha(),
+                )
             };
             if let Some(credentials) = built
-                && (has_net_device || first_seen.elapsed() >= NETWORK_HEADER_GRACE)
+                && ((has_net_device && has_drive_captcha)
+                    || first_seen.elapsed() >= DRIVE_CAPTCHA_GRACE)
             {
                 for task in tasks {
                     task.abort();
@@ -906,6 +956,336 @@ pub async fn login_and_capture_with_options(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Request inputs for refreshing a drive `x-captcha-token` through the official web page.
+pub struct BrowserCaptchaRequest<'a> {
+    pub url: &'a str,
+    pub client_id: &'a str,
+    pub device_id: &'a str,
+    pub access_token: &'a str,
+    pub expires_in: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptchaRefreshError {
+    BrowserUnavailable,
+    BrowserLaunchFailed,
+    ProfileBusy,
+    ProfileUnavailable,
+    LoginRequired,
+    VerificationRequired,
+    Timeout,
+    Failed,
+}
+
+impl CaptchaRefreshError {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::BrowserUnavailable => "browser_unavailable",
+            Self::BrowserLaunchFailed => "browser_launch_failed",
+            Self::ProfileBusy => "profile_busy",
+            Self::ProfileUnavailable => "profile_unavailable",
+            Self::LoginRequired => "login_required",
+            Self::VerificationRequired => "verification_required",
+            Self::Timeout => "timeout",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl From<ProfileError> for CaptchaRefreshError {
+    fn from(error: ProfileError) -> Self {
+        match error {
+            ProfileError::Busy => Self::ProfileBusy,
+            ProfileError::InvalidPath
+            | ProfileError::CreateFailed
+            | ProfileError::OpenFailed
+            | ProfileError::InspectFailed
+            | ProfileError::InvalidPermissions
+            | ProfileError::LockFailed => Self::ProfileUnavailable,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CaptchaRefreshState {
+    files_token: Option<String>,
+    any_drive_token: Option<(String, Instant)>,
+    verification_required: bool,
+}
+
+fn sync_access_token_script(req: &BrowserCaptchaRequest<'_>, origin: &str) -> Option<String> {
+    let origin_json = serde_json::to_string(origin).ok()?;
+    let client_json = serde_json::to_string(req.client_id).ok()?;
+    let access_json = serde_json::to_string(req.access_token).ok()?;
+    let expires_json = match req.expires_in.filter(|&secs| secs > 0) {
+        Some(secs) => secs.to_string(),
+        None => "null".to_owned(),
+    };
+    Some(format!(
+        r#"(() => {{
+  try {{
+    if (location.origin !== {origin_json}) return;
+    const cid = {client_json};
+    const key = 'credentials_' + cid;
+    let existing = {{}};
+    try {{
+      const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+      if (parsed && typeof parsed === 'object') existing = parsed;
+    }} catch {{}}
+    existing.access_token = {access_json};
+    existing.refresh_token = '';
+    existing.token_type = existing.token_type || 'Bearer';
+    if ({expires_json} !== null) existing.expires_in = {expires_json};
+    localStorage.setItem(key, JSON.stringify(existing));
+    for (let i = localStorage.length - 1; i >= 0; i--) {{
+      const k = localStorage.key(i);
+      if (k === 'captcha_' + cid || (k && k.startsWith('captcha_' + cid + '.'))) {{
+        localStorage.removeItem(k);
+      }}
+    }}
+  }} catch {{}}
+}})();"#
+    ))
+}
+
+/// Load the official `pan.xunlei.com` web session in headless Chromium to obtain a fresh
+/// drive `x-captcha-token` without forging signatures or consuming `refresh_token`.
+pub async fn refresh_drive_captcha_with_options(
+    exe: &Path,
+    profile: &Profile,
+    req: &BrowserCaptchaRequest<'_>,
+    options: LaunchOptions,
+) -> std::result::Result<String, CaptchaRefreshError> {
+    if !valid_token(req.client_id) || !valid_token(req.device_id) || !valid_token(req.access_token)
+    {
+        return Err(CaptchaRefreshError::Failed);
+    }
+    let origin = req.url.trim_end_matches('/');
+    let test_origin = if origin == SITE.trim_end_matches('/') {
+        None
+    } else {
+        Some(origin.to_owned())
+    };
+    let init_script = sync_access_token_script(req, origin).ok_or(CaptchaRefreshError::Failed)?;
+
+    let config = build_browser_config(exe, profile, true, options)
+        .map_err(|_| CaptchaRefreshError::BrowserLaunchFailed)?;
+    let (mut browser, mut handler) = Browser::launch(config)
+        .await
+        .map_err(|_| CaptchaRefreshError::BrowserLaunchFailed)?;
+    let pump = tokio::spawn(async move { while let Some(Ok(_)) = handler.next().await {} });
+
+    let result = async {
+        let page = timeout(Duration::from_secs(10), browser.new_page("about:blank"))
+            .await
+            .map_err(|_| CaptchaRefreshError::Timeout)?
+            .map_err(|_| CaptchaRefreshError::Failed)?;
+
+        let _ = timeout(
+            Duration::from_secs(5),
+            page.execute(AddScriptToEvaluateOnNewDocumentParams::new(init_script)),
+        )
+        .await;
+
+        let shared = Arc::new(Mutex::new(CaptchaRefreshState::default()));
+        let pending_captcha: Arc<Mutex<HashMap<RequestId, ()>>> = Arc::default();
+        let mut tasks = Vec::new();
+
+        let mut req_events = page
+            .event_listener::<EventRequestWillBeSent>()
+            .await
+            .map_err(|_| CaptchaRefreshError::Failed)?;
+        let req_shared = shared.clone();
+        let req_origin = test_origin.clone();
+        let expected_client = req.client_id.to_owned();
+        let expected_device = req.device_id.to_owned();
+        tasks.push(tokio::spawn(async move {
+            while let Some(event) = req_events.next().await {
+                let Some(url) = allowed_api_url(&event.request.url, req_origin.as_deref()) else {
+                    continue;
+                };
+                if !is_drive_api_url(&url, req_origin.as_deref()) {
+                    continue;
+                }
+                let Some(map) = event.request.headers.inner().as_object() else {
+                    continue;
+                };
+                let mut captcha = None;
+                let mut client_id = None;
+                let mut device_id = None;
+                for (name, value) in map {
+                    let Some(text) = value.as_str() else {
+                        continue;
+                    };
+                    if name.eq_ignore_ascii_case("x-captcha-token") {
+                        captcha = clean_token(Some(text));
+                    } else if name.eq_ignore_ascii_case("x-client-id") {
+                        client_id = clean_token(Some(text));
+                    } else if name.eq_ignore_ascii_case("x-device-id") {
+                        device_id = clean_token(Some(text));
+                    }
+                }
+                let Some(token) = captcha else {
+                    continue;
+                };
+                if client_id
+                    .as_deref()
+                    .is_some_and(|cid| cid != expected_client)
+                    || device_id
+                        .as_deref()
+                        .is_some_and(|did| did != expected_device)
+                {
+                    continue;
+                }
+                let mut guard = req_shared.lock().unwrap_or_else(|e| e.into_inner());
+                if url.path().ends_with("/drive/v1/files") {
+                    guard.files_token = Some(token);
+                } else if guard.any_drive_token.is_none() {
+                    guard.any_drive_token = Some((token, Instant::now()));
+                }
+            }
+        }));
+
+        let mut resp_events = page
+            .event_listener::<EventResponseReceived>()
+            .await
+            .map_err(|_| CaptchaRefreshError::Failed)?;
+        let resp_pending = pending_captcha.clone();
+        let resp_origin = test_origin;
+        tasks.push(tokio::spawn(async move {
+            while let Some(event) = resp_events.next().await {
+                let Some(url) = allowed_api_url(&event.response.url, resp_origin.as_deref()) else {
+                    continue;
+                };
+                if matches!(classify_endpoint(&url), Some(AuthEndpoint::Captcha)) {
+                    resp_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(event.request_id.clone(), ());
+                }
+            }
+        }));
+
+        let mut done_events = page
+            .event_listener::<EventLoadingFinished>()
+            .await
+            .map_err(|_| CaptchaRefreshError::Failed)?;
+        let done_page = page.clone();
+        let done_shared = shared.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Some(event) = done_events.next().await {
+                let tracked = pending_captcha
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&event.request_id)
+                    .is_some();
+                if !tracked {
+                    continue;
+                }
+                let Ok(Ok(body)) = timeout(
+                    Duration::from_secs(4),
+                    done_page.execute(GetResponseBodyParams::new(event.request_id.clone())),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let bytes = if body.result.base64_encoded {
+                    match base64::engine::general_purpose::STANDARD.decode(&body.result.body) {
+                        Ok(decoded) => decoded,
+                        Err(_) => continue,
+                    }
+                } else {
+                    body.result.body.into_bytes()
+                };
+                let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                let blocked = ["url", "error_url"]
+                    .iter()
+                    .any(|key| !data[*key].is_null() && data[*key] != "");
+                if blocked {
+                    done_shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .verification_required = true;
+                }
+            }
+        }));
+
+        let nav_url = serde_json::to_string(req.url).map_err(|_| CaptchaRefreshError::Failed)?;
+        if page
+            .evaluate_expression(format!("location.assign({nav_url})"))
+            .await
+            .is_err()
+        {
+            for task in tasks {
+                task.abort();
+            }
+            return Err(CaptchaRefreshError::Failed);
+        }
+
+        let state_expr = state_expression(origin);
+        let deadline = Instant::now() + CAPTCHA_REFRESH_TIMEOUT;
+        let mut login_seen = 0u8;
+        let outcome = loop {
+            {
+                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.verification_required {
+                    break Err(CaptchaRefreshError::VerificationRequired);
+                }
+                if let Some(token) = &guard.files_token {
+                    break Ok(token.clone());
+                }
+                if let Some((token, seen_at)) = &guard.any_drive_token
+                    && seen_at.elapsed() >= Duration::from_secs(2)
+                {
+                    break Ok(token.clone());
+                }
+            }
+            if Instant::now() >= deadline {
+                let fallback = shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .any_drive_token
+                    .as_ref()
+                    .map(|(t, _)| t.clone());
+                break fallback.ok_or(CaptchaRefreshError::Timeout);
+            }
+            if pump.is_finished() {
+                break Err(CaptchaRefreshError::Failed);
+            }
+            if matches!(poll_state(&page, &state_expr).await, Ok(1)) {
+                login_seen = login_seen.saturating_add(1);
+                if login_seen >= 2 {
+                    break Err(CaptchaRefreshError::LoginRequired);
+                }
+            } else {
+                login_seen = 0;
+            }
+            sleep(Duration::from_millis(300)).await;
+        };
+
+        for task in tasks {
+            task.abort();
+        }
+        outcome
+    }
+    .await;
+
+    let shutdown = timeout(Duration::from_secs(6), async {
+        let _ = browser.close().await;
+        browser.wait().await
+    })
+    .await;
+    if !matches!(shutdown, Ok(Ok(_))) {
+        let _ = browser.kill().await;
+        let _ = browser.wait().await;
+    }
+    pump.abort();
+    result
 }
 
 /// Ensure a valid official Xunlei web session and capture its credentials via CDP.

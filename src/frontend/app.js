@@ -366,16 +366,33 @@ function renderCloudLogin() {
     ? text("xunleiMember").replace("{time}", new Date(member.expires_at * 1000).toLocaleString(language))
     : text(member?.expires_at ? "xunleiExpired" : "xunleiStandard");
   const status = document.querySelector("#xunlei-renew-status");
-  const failed = downloadStatus.queues.some((q) => q.provider === "xunlei" && q.phase === "login_failed");
+  const xunleiQueue = downloadStatus.queues.find((q) => q.provider === "xunlei");
+  const failed = Boolean(
+    config.has_tokens && (xunleiQueue?.phase === "login_failed" || xunleiQueue?.login_state === "rejected")
+  );
+  if (!smsActive && xunleiSmsStatus.dataset.kind === "success" && (!config.has_tokens || failed)) {
+    setSmsStatus("", "");
+  }
+  const refreshResult = providers.xunlei.querySelector(".refresh-result");
+  if (refreshResult && failed && !refreshResult.classList.contains("refresh-error")) {
+    showMessage(refreshResult, "");
+  }
   const renewalState = !config.auto_refresh ? "xunleiManual"
     : config.renewal_error?.kind === "login_required" ? "xunleiRejected"
     : config.renewal_error ? "xunleiRetry"
     : config.expires_at ? "xunleiAutomatic" : "xunleiPending";
-  const details = [text(renewalState)];
-  if (failed && config.has_tokens) details.unshift(text("xunleiReauth"));
-  if (Number.isFinite(config.expires_at)) {
-    const time = new Date(config.expires_at * 1000).toLocaleString(language);
-    details.push(text("xunleiExpiry").replace("{time}", time));
+  const details = [];
+  if (failed) {
+    details.push(text("xunleiReauth"));
+    if (config.renewal_error) {
+      details.push(text(config.renewal_error.kind === "login_required" ? "xunleiRejected" : "xunleiRetry"));
+    }
+  } else {
+    details.push(text(renewalState));
+    if (Number.isFinite(config.expires_at)) {
+      const time = new Date(config.expires_at * 1000).toLocaleString(language);
+      details.push(text("xunleiExpiry").replace("{time}", time));
+    }
   }
   status.textContent = details.join(" · ");
   document.querySelector("#xunlei-clear").hidden = !config.auto_refresh;

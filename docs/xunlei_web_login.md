@@ -12,7 +12,8 @@
 2. **无头 Chromium 手机短信官方登录与 CDP 会话捕获（`src/browser/src/sms_login.rs`、`src/browser/src/lib.rs`）**
    - 专用浏览器目录位于 `$HOME/.download-manager-xunlei`（容器内即 `/config/.download-manager-xunlei`，服务端与 `xunlei-web-login` CLI 共用同一路径解析，且在 `HOME` 为 `/` 或缺失时回退到 `/config`），权限 `0700`，使用 `O_NOFOLLOW`、UID 校验和排他文件锁；仅在文件锁被其他会话持有时返回 `xunleiSmsProfileBusy`（HTTP 409），目录创建、权限、属主或打开异常会返回脱敏的 `xunleiSmsProfileUnavailable`（HTTP 503）。
    - `SmsLoginSession::start` 启动无头 Chromium，清除旧的迅雷站点会话，打开 `https://pan.xunlei.com/`，定位官方登录页及其 `https://i.xunlei.com/` OAuth iframe，填入用户提交的手机号、勾选协议并触发官方「获取验证码」。
-   - `SmsLoginSession::submit_code` 在同一活跃无头浏览器会话中填入用户收到的短信验证码并点击官方「登录」；登录进入云盘界面后，仅针对官方迅雷 HTTPS 域名通过 CDP `Network` 事件和 `localStorage` 捕获 `access_token`、`refresh_token`、`client_id`、`device_id`（以及可选 `captcha_token`），随即关闭无头浏览器并释放锁。
+   - `SmsLoginSession::submit_code` 在同一活跃无头浏览器会话中填入用户收到的短信验证码并点击官方「登录」；登录进入云盘界面后，仅针对官方迅雷 HTTPS 域名通过 CDP `Network` 事件和 `localStorage` 捕获 `access_token`、`refresh_token`、`client_id`、`device_id` 与云盘 API 请求上的 `x-captcha-token`（忽略 `i.xunlei.com` 登录 iframe 的临时验证码令牌），随即关闭无头浏览器并释放锁。
+   - 当云盘接口返回 `captcha_invalid` 且直接 `POST /v1/shield/captcha/init` 无法通过云盘接口校验时，后端会通过容器内无头 Chromium 打开本机官方 `pan.xunlei.com` 会话（仅同步当前 `access_token`，不向浏览器写入 `refresh_token` 以避免与自动续期竞争），刷新并持久化官方云盘 `x-captcha-token`，不伪造签名也不绕过图形/滑块验证。
    - 若验证码错误会保留浏览器会话供直接重新输入；若迅雷触发图形/滑块等额外安全验证，程序不会尝试绕过，而是关闭浏览器并返回脱敏错误提示；空闲会话超过 5 分钟或关闭设置对话框/退出账号时自动关闭浏览器释放内存。
    - 绝不持久化或记录手机号、短信验证码、令牌或原始上游文本。
 
