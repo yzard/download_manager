@@ -339,22 +339,29 @@ impl Xunlei {
             }))
             .send()
             .await
-            .map_err(api::network)?;
+            .map_err(|err| {
+                let error = api::network(err);
+                eprintln!(
+                    "xunlei auth failed stage=refresh reason={}",
+                    FailureReason::from(&error)
+                );
+                error
+            })?;
         let status = response.status();
-        let data = response
-            .json::<Value>()
-            .await
-            .map_err(|_| GrantError::rejected(status.as_u16(), &Value::Null))?;
-        if !status.is_success()
-            || data.get("error").is_some_and(|v| v != "" && v != "success")
-            || data.get("error_code").is_some_and(|v| v != 0)
-        {
+        let data = api::auth_json("refresh", response).await;
+        if !status.is_success() || api::failed(&data) {
             return Err(GrantError::rejected(status.as_u16(), &data));
         }
-        let grant: Grant = serde_json::from_value(data).map_err(|_| invalid())?;
-        if grant.expires_in <= 0 || grant.access_token.is_empty() {
-            return Err(invalid().into());
-        }
+        let grant: Grant = serde_json::from_value::<Grant>(data)
+            .ok()
+            .filter(|grant| grant.expires_in > 0 && !grant.access_token.is_empty())
+            .ok_or_else(|| {
+                eprintln!(
+                    "xunlei auth failed stage=refresh http={} reason=incomplete_grant",
+                    status.as_u16()
+                );
+                invalid()
+            })?;
         config.access_token = grant.access_token;
         if let Some(token) = grant.refresh_token.filter(|t| !t.is_empty()) {
             config.refresh_token = token;
@@ -370,8 +377,12 @@ impl Xunlei {
         let me = api::read(request)
             .await
             .map_err(|err| GrantError::Lookup(err.into_io()))?;
-        let account = api::account(&me).map_err(GrantError::Lookup)?;
+        let account = api::account(&me).map_err(|error| {
+            eprintln!("xunlei auth failed stage=account reason=missing_identity");
+            GrantError::Lookup(error)
+        })?;
         if config.account_id.as_ref().is_some_and(|id| *id != account) {
+            eprintln!("xunlei auth failed stage=account reason=account_mismatch");
             return Err(GrantError::Account);
         }
         config.account_id = Some(account);
@@ -455,14 +466,16 @@ impl Xunlei {
                 .send()
                 .await
                 .map_err(api::network)?;
-            if !response.status().is_success() {
+            let status = response.status();
+            let data = api::auth_json("captcha", response).await;
+            if !status.is_success() || api::failed(&data) {
                 return Err(login_required());
             }
-            let data = api::decode(response).await.map_err(|_| login_required())?;
             if ["url", "error_url"]
                 .iter()
                 .any(|key| !data[*key].is_null() && data[*key] != "")
             {
+                eprintln!("xunlei auth failed stage=captcha reason=verification_required");
                 return Err(login_required());
             }
             config.captcha_token = data["captcha_token"]

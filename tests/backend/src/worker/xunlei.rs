@@ -945,3 +945,49 @@ async fn refresh_login_preserves_previous_session_and_reports_safe_errors() {
         );
     }
 }
+
+#[test]
+fn auth_logs_preserve_provider_codes_and_classify_without_echoing_credentials() {
+    let response = json!({
+        "error_code":"4122",
+        "error":"invalid_grant",
+        "error_description":"Refresh token expired: private-value\nAuthorization: Bearer secret",
+        "access_token":"private-access",
+        "refresh_token":"private-refresh",
+        "captcha_token":"private-captcha",
+        "url":"https://example.invalid/?token=private"
+    });
+    assert_eq!(
+        api::auth_diagnostic("refresh", 400, &response),
+        "xunlei auth failed stage=refresh http=400 error_code=4122 error=invalid_grant reason=expired"
+    );
+    assert_eq!(
+        api::auth_diagnostic(
+            "account",
+            401,
+            &json!({"error_code":16,"error":"unauthenticated"})
+        ),
+        "xunlei auth failed stage=account http=401 error_code=16 error=unauthenticated reason=unauthenticated"
+    );
+    assert_eq!(
+        api::auth_diagnostic(
+            "captcha",
+            200,
+            &json!({"code":"9","msg":"需要验证码 private"})
+        ),
+        "xunlei auth failed stage=captcha http=200 error_code=9 error=captcha_required reason=verification_required"
+    );
+    assert_eq!(
+        api::auth_diagnostic(
+            "refresh",
+            400,
+            &json!({
+                "error_code":"42\nsecret",
+                "error":"private_secret",
+                "message":"Bearer secret",
+                "code":"12345678901234567890123"
+            })
+        ),
+        "xunlei auth failed stage=refresh http=400 error_code=none error=unknown reason=unknown"
+    );
+}

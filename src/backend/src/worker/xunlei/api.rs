@@ -91,7 +91,11 @@ pub(super) async fn read(request: RequestBuilder) -> Result<Value, ReadError> {
         }
     };
     let status = response.status();
-    let data = response.json::<Value>().await.unwrap_or(Value::Null);
+    let data = if response.url().path().ends_with("/user/me") {
+        auth_json("account", response).await
+    } else {
+        response.json::<Value>().await.unwrap_or(Value::Null)
+    };
     let code = data["error_code"].as_i64();
     if code == Some(9) || data["error_code"] == "9" || data["error"] == "captcha_invalid" {
         return Err(ReadError::Captcha);
@@ -112,11 +116,93 @@ pub(super) async fn decode(response: Response) -> io::Result<Value> {
     validate(response.json().await.map_err(|_| invalid())?)
 }
 
-fn validate(data: Value) -> io::Result<Value> {
-    if !data.is_object()
+// Never interpolate provider text, headers, URLs or credentials. Only numeric
+// business codes and known error names may cross the logging boundary.
+pub(super) fn auth_diagnostic(stage: &'static str, http: u16, data: &Value) -> String {
+    let code = ["error_code", "code", "error"]
+        .iter()
+        .find_map(|key| {
+            let value = &data[*key];
+            value
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .or_else(|| value.as_str()?.parse::<i32>().ok())
+        })
+        .map_or_else(|| "none".to_owned(), |n| n.to_string());
+    let error = match data["error"].as_str() {
+        Some(
+            name @ ("invalid_grant"
+            | "invalid_token"
+            | "invalid_client"
+            | "invalid_request"
+            | "invalid_refresh_token"
+            | "refresh_token_invalid"
+            | "refresh_token_expired"
+            | "token_expired"
+            | "invalid_scope"
+            | "unauthenticated"
+            | "unauthorized_client"
+            | "unsupported_grant_type"
+            | "invalid_device"
+            | "device_mismatch"
+            | "access_denied"
+            | "captcha_invalid"
+            | "captcha_required"
+            | "verification_required"
+            | "temporarily_unavailable"
+            | "server_error"
+            | "too_many_requests"),
+        ) => name,
+        _ if !data.is_object() => "invalid_response",
+        _ if code == "9" => "captcha_required",
+        _ if http == 429 => "rate_limited",
+        _ if http >= 500 => "server_error",
+        _ => "unknown",
+    };
+    let description = ["error_description", "message", "msg"]
+        .iter()
+        .find_map(|key| data[*key].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let reason = if description.contains("expired") || description.contains("过期") {
+        "expired"
+    } else if description.contains("revoked") || description.contains("撤销") {
+        "revoked"
+    } else if description.contains("already used") || description.contains("已使用") {
+        "already_used"
+    } else if description.contains("device") || description.contains("设备") {
+        "device_related"
+    } else if description.contains("client") || description.contains("客户端") {
+        "client_related"
+    } else if description.contains("验证码") || description.contains("captcha") {
+        "verification_required"
+    } else if description.contains("invalid") || description.contains("无效") {
+        "invalid"
+    } else {
+        error
+    };
+    format!(
+        "xunlei auth failed stage={stage} http={http} error_code={code} error={error} reason={reason}"
+    )
+}
+
+pub(super) async fn auth_json(stage: &'static str, response: Response) -> Value {
+    let status = response.status();
+    let data = response.json::<Value>().await.unwrap_or(Value::Null);
+    if !status.is_success() || failed(&data) {
+        eprintln!("{}", auth_diagnostic(stage, status.as_u16(), &data));
+    }
+    data
+}
+
+pub(super) fn failed(data: &Value) -> bool {
+    !data.is_object()
         || data.get("error").is_some_and(|v| v != "" && v != "success")
         || data.get("error_code").is_some_and(|v| v != 0)
-    {
+}
+
+fn validate(data: Value) -> io::Result<Value> {
+    if failed(&data) {
         return Err(invalid());
     }
     Ok(data)

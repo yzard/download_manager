@@ -404,7 +404,6 @@ for (const [provider, form] of Object.entries(providers)) {
     if (verifying) {
       if (payload.access_token.trim() || payload.clear_refresh) throw new Error("xunleiRefreshOnly");
       showMessage(result, "xunleiValidating");
-      form.elements.refresh_token.value = "";
     }
     try {
       response = await submitJson(`/api/v1/${provider}/save-settings`, {...payload, ...options});
