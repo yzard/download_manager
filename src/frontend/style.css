@@ -914,3 +914,7 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
 .cloud-state { flex: 1 1 150px; font-size: var(--text-sm); color: var(--text-muted); }
 .cloud-state[data-state="connected"] { color: var(--success); }
 .cloud-state[data-state="rejected"] { color: var(--danger); }
+
+#xunlei-advanced { margin-top: var(--space-3); font-size: var(--text-sm); }
+#xunlei-advanced summary { cursor: pointer; color: var(--text-muted); }
+#xunlei-advanced summary:hover { color: var(--text); }

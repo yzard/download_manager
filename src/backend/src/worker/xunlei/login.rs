@@ -165,8 +165,10 @@ impl Xunlei {
     }
 
     async fn renew(&self, previous: XunleiSettings, client: Client) -> io::Result<XunleiSettings> {
-        // Establish the account with the original bearer before trusting a refresh grant.
-        if previous.refresh_token.is_empty() || previous.account_id.is_none() {
+        // When both credentials were supplied, verify the original bearer first.
+        if previous.refresh_token.is_empty()
+            || (previous.account_id.is_none() && !previous.access_token.is_empty())
+        {
             return Err(login_required());
         }
         let provider = self.clone();
@@ -225,7 +227,16 @@ impl Xunlei {
         .await
         .map_err(api::network)?;
         if !response.status().is_success() {
-            return Err(if matches!(response.status().as_u16(), 400 | 401 | 403) {
+            let status = response.status().as_u16();
+            let body = response.json::<Value>().await.unwrap_or_default();
+            let kind = match body["error"].as_str() {
+                Some("invalid_client" | "unauthorized_client") => "client",
+                Some("invalid_grant" | "invalid_token") => "grant",
+                Some("captcha_invalid" | "captcha_required") => "verification",
+                _ => "other",
+            };
+            eprintln!("xunlei grant failed http={status} reason={kind}");
+            return Err(if matches!(status, 400 | 401 | 403) {
                 login_required()
             } else {
                 invalid()
@@ -233,7 +244,7 @@ impl Xunlei {
         }
         let data = api::decode(response).await.map_err(|_| login_required())?;
         let grant: Grant = serde_json::from_value(data).map_err(|_| invalid())?;
-        if grant.expires_in <= 0 {
+        if grant.expires_in <= 0 || grant.access_token.is_empty() {
             return Err(invalid());
         }
         config.access_token = grant.access_token;
@@ -267,9 +278,10 @@ impl Xunlei {
                 return Err(error);
             }
         };
-        if config.account_id.as_deref() != Some(account.as_str()) {
+        if config.account_id.as_ref().is_some_and(|id| *id != account) {
             return Err(login_required());
         }
+        config.account_id = Some(account);
         self.persist(config.clone()).await?;
         self.membership.send_modify(|old| {
             *old = Membership {
@@ -386,6 +398,15 @@ impl Xunlei {
     }
 
     pub(super) async fn account(&self, client: &Client, revision: u64) -> io::Result<String> {
+        let config = self.latest(revision)?;
+        if config.access_token.is_empty() {
+            // The grant is verified with /user/me before it is persisted.
+            return self
+                .renew(config, client.clone())
+                .await?
+                .account_id
+                .ok_or_else(login_required);
+        }
         let me = self
             .get(
                 client,

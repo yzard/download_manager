@@ -248,6 +248,20 @@ pub fn load_xunlei(path: &Path) -> io::Result<XunleiSettings> {
     }
 }
 
+// Create one installation identity. Discard imported browser device IDs and
+// their device-specific captcha state before starting any network request.
+pub fn initialize_xunlei(path: &Path) -> io::Result<XunleiSettings> {
+    let mut config = load_xunlei(path)?;
+    if !config.local_device || config.device_id.is_empty() {
+        config.device_id = crate::auth::new_token()?[..32].to_owned();
+        config.local_device = true;
+        config.captcha_token.clear();
+        config.auth_version = config.auth_version.wrapping_add(1);
+        save_xunlei(path, &config)?;
+    }
+    Ok(config)
+}
+
 pub fn save_xunlei(path: &Path, settings: &XunleiSettings) -> io::Result<()> {
     connect(path)?.execute("INSERT INTO xunlei_settings(singleton,configuration) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET configuration=excluded.configuration",[serde_json::to_string(settings)?]).map_err(io::Error::other)?;
     Ok(())

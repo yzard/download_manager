@@ -121,3 +121,34 @@ fn xunlei_settings_survive_v9_migration_and_restart() {
     assert!(load_xunlei(&path).unwrap() == settings);
     assert!(!load_baidu(&path).unwrap().delete_on_remove);
 }
+
+#[test]
+fn nas_device_replaces_imported_id_once_and_survives_logout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.sqlite3");
+    let mut old = load_xunlei(&path).unwrap();
+    old.device_id = "imported-browser-id".into();
+    old.client_id = "configured-client".into();
+    old.captcha_token = "old-device".into();
+    old.access_token = "test".into();
+    save_xunlei(&path, &old).unwrap();
+    let mut first = initialize_xunlei(&path).unwrap();
+    assert_eq!(first.device_id.len(), 32);
+    assert!(first.device_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(first.captcha_token.is_empty());
+    assert!(first.local_device);
+    assert_eq!(first.client_id, old.client_id);
+    assert_eq!(first.access_token, old.access_token);
+    assert!(initialize_xunlei(&path).unwrap() == first);
+    first.logout();
+    save_xunlei(&path, &first).unwrap();
+    let second = initialize_xunlei(&path).unwrap();
+    assert_eq!(first.device_id, second.device_id);
+    assert!(!second.has_tokens());
+    assert_ne!(
+        second.device_id,
+        initialize_xunlei(&dir.path().join("other.sqlite3"))
+            .unwrap()
+            .device_id
+    );
+}

@@ -207,21 +207,20 @@
         <fieldset class="settings-section">
           <legend><span data-text="xunlei">迅雷云盘</span></legend>
           <p class="help" id="xunlei-membership" role="status"></p>
-          <p class="help" data-text="xunleiHelp">登录迅雷云盘网页版，在浏览器的「网络」面板找到 drive/v1/files 请求，填写下面三个请求头。</p>
+          <label class="field">Refresh Token <input class="mono" name="refresh_token" type="password" maxlength="4096" aria-describedby="xunlei-description"></label>
           <p class="help" id="xunlei-description"></p>
-          <div class="field-grid">
-            <label class="field">Authorization <input class="mono" name="access_token" type="password" maxlength="4096"></label>
-            <label class="field">X-Device-Id <input class="mono" name="device_id" type="password" maxlength="4096"></label>
+          <p class="help" id="xunlei-renew-status" role="status"></p>
+          <details id="xunlei-advanced">
+            <summary data-text="xunleiAdvanced">高级登录设置</summary>
+            <p class="help" data-text="xunleiHelp">首次配置只需提供与刷新令牌匹配的 X-Client-Id。NAS 自动生成并保存自己的设备标识。</p>
             <label class="field">X-Client-Id <input class="mono" name="client_id" type="password" maxlength="4096"></label>
-          </div>
+            <label class="field">Authorization <input class="mono" name="access_token" type="password" maxlength="4096"></label>
+            <p class="help" data-text="xunleiBearerHelp">仅临时登录时填 Access Token。更换登录信息时请同时更新 Refresh Token。</p>
+            <label class="switch-option" id="xunlei-clear" hidden><input name="clear_refresh" type="checkbox"> <span data-text="xunleiClear">保存时清除刷新令牌</span></label>
+          </details>
           <label class="field"><span data-text="xunleiWorkers">会员下载线程数（1–16，默认 8，下次传输生效）</span>
             <input name="workers" type="number" min="1" max="16" step="1" required value="8">
           </label>
-          <h3 class="subsection-title" data-text="xunleiRenew">自动更新 Access Token（可选）</h3>
-          <p class="help" id="xunlei-renew-status" role="status"></p>
-          <label class="field">Refresh Token <input class="mono" name="refresh_token" type="password" maxlength="4096" aria-describedby="xunlei-renew-help"></label>
-          <p class="help" id="xunlei-renew-help" data-text="xunleiRenewHelp">此授权只用于更新登录状态，不会续费会员。已绑定账号可单独补填同一会话的 refresh_token。更换 Authorization、设备或客户端时，请重新填写刷新令牌，否则将关闭续期。</p>
-          <label class="switch-option" id="xunlei-clear" hidden><input name="clear_refresh" type="checkbox"> <span data-text="xunleiClear">保存时清除刷新令牌</span></label>
           <div class="provider-options"></div>
           <div class="form-footer">
             <p class="error" role="alert"></p>

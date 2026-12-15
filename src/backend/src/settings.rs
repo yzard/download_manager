@@ -201,6 +201,8 @@ pub struct XunleiSettings {
     pub captcha_token: String,
     #[serde(default)]
     pub workers: Option<u8>,
+    #[serde(default)]
+    pub local_device: bool,
     pub device_id: String,
     pub client_id: String,
     pub monitor_directory: String,
@@ -214,11 +216,14 @@ impl XunleiSettings {
         self.auth_version = self.auth_version.wrapping_add(1);
         self.access_token.clear();
         self.refresh_token.clear();
-        self.device_id.clear();
-        self.client_id.clear();
+        // Device and public client identifiers are reused on the next login.
         self.captcha_token.clear();
         self.account_id = None;
         self.expires_at = None;
+    }
+
+    pub fn has_tokens(&self) -> bool {
+        !self.access_token.is_empty() || !self.refresh_token.is_empty()
     }
 
     pub fn workers(&self) -> u8 {
@@ -227,16 +232,24 @@ impl XunleiSettings {
 
     // Only the service can set account binding, expiry and credential revision.
     pub fn merge(&mut self, old: &Self, clear_refresh: bool) {
+        let refresh_login = !clear_refresh
+            && !self.refresh_token.trim().is_empty()
+            && self.access_token.trim().is_empty();
+        self.local_device = old.local_device;
+        self.device_id = old.device_id.clone();
         for (value, saved) in [
             (&mut self.access_token, &old.access_token),
             (&mut self.client_id, &old.client_id),
-            (&mut self.device_id, &old.device_id),
         ] {
             *value = if value.trim().is_empty() {
                 saved.clone()
             } else {
                 value.trim().to_owned()
             };
+        }
+        // A rejected, never-bound bearer must not block an explicit refresh-only login.
+        if refresh_login && (old.account_id.is_none() || self.client_id != old.client_id) {
+            self.access_token.clear();
         }
         self.access_token = self
             .access_token
@@ -259,7 +272,7 @@ impl XunleiSettings {
         } else if self.refresh_token.is_empty() && !new_identity {
             self.refresh_token = old.refresh_token.clone();
         }
-        self.account_id = if new_identity {
+        self.account_id = if new_identity && !refresh_login {
             None
         } else {
             old.account_id.clone()
@@ -283,7 +296,7 @@ impl XunleiSettings {
         ]
         .iter()
         .any(|value| value.len() > 4096 || !value.bytes().all(|b| b.is_ascii_graphic()))
-            || self.access_token.is_empty()
+            || !self.has_tokens()
             || self.device_id.is_empty()
             || self.client_id.is_empty()
         {

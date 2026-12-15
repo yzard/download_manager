@@ -566,7 +566,7 @@ async fn no_refresh_when_disabled_or_revision_is_stale() {
 #[test]
 fn settings_preserve_or_clear_refresh_without_exposing_secrets() {
     let old = credentials();
-    let mut payload = json!({"access_token":"","captcha_token":"ignored","client_id":"","device_id":"","monitor_directory":"/folder","check_interval_seconds":300,"delete_on_remove":false,"delete_after_download":false,"refresh_token":"","clear_refresh":false});
+    let mut payload = json!({"access_token":"","captcha_token":"ignored","client_id":"","monitor_directory":"/folder","check_interval_seconds":300,"delete_on_remove":false,"delete_after_download":false,"refresh_token":"","clear_refresh":false});
     assert!(serde_json::from_value::<crate::XunleiInput>(payload.clone()).is_err());
     payload.as_object_mut().unwrap().remove("captcha_token");
     let input: crate::XunleiInput = serde_json::from_value(payload).unwrap();
@@ -833,4 +833,35 @@ async fn failed_proactive_grant_backs_off_and_keeps_working_access() {
             && config.captcha_token.is_empty()
     );
     assert_eq!(config.monitor_directory, "/");
+}
+
+#[tokio::test]
+async fn refresh_only_login_replaces_unbound_bearer_and_pins_verified_account() {
+    let mock = Mock::new(vec![grant(), json!({"id":"account"})]).await;
+    let mut old = credentials();
+    old.account_id = None;
+    old.refresh_token.clear();
+    let mut payload = json!({"refresh_token":"refresh","monitor_directory":"/","check_interval_seconds":300,"delete_after_download":false,"delete_on_remove":false});
+    let input: crate::XunleiInput = serde_json::from_value(payload.clone()).unwrap();
+    payload["device_id"] = json!("external");
+    assert!(serde_json::from_value::<crate::XunleiInput>(payload).is_err());
+    let config = input.merge(&old);
+    assert!(config.validate().is_ok());
+    assert!(config.access_token.is_empty());
+    assert_eq!(config.client_id, old.client_id);
+    assert_eq!(config.device_id, old.device_id);
+    let revision = config.auth_version;
+    let provider = login_provider(&mock, config);
+    assert_eq!(
+        provider.account(&mock.session.api, revision).await.unwrap(),
+        "account"
+    );
+    let saved = crate::storage::load_xunlei(&mock._dir.path().join("login.sqlite3")).unwrap();
+    assert_eq!(saved.account_id.as_deref(), Some("account"));
+    assert_eq!(saved.refresh_token, "rotated");
+    assert_eq!(saved.access_token, "new");
+    assert_eq!(
+        mock.requests.lock().unwrap().as_slice(),
+        ["POST /auth/token", "GET /user/me"]
+    );
 }

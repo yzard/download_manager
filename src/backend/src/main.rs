@@ -563,7 +563,7 @@ async fn download_status(
         let snapshot = queue.status.read().await;
         let configured = match provider {
             Baidu::ID => settings.baidu.has_tokens(),
-            Xunlei::ID => !settings.xunlei.access_token.is_empty(),
+            Xunlei::ID => settings.xunlei.has_tokens(),
             _ => true,
         };
         if !configured {
@@ -646,6 +646,7 @@ struct XunleiView {
     membership: Membership,
     #[serde(flatten)]
     provider: ProviderView,
+    has_client: bool,
     auto_refresh: bool,
     renewal_error: Option<worker::FailureReason>,
     expires_at: Option<i64>,
@@ -667,12 +668,13 @@ fn xunlei_view(config: &XunleiSettings, membership: Membership) -> XunleiView {
     XunleiView {
         workers: config.workers(),
         membership,
+        has_client: !config.client_id.is_empty(),
         auto_refresh: !config.refresh_token.is_empty(),
         renewal_error: None,
         expires_at: config.expires_at,
         provider: ProviderView {
             provider: Xunlei::ID,
-            has_tokens: !config.access_token.is_empty(),
+            has_tokens: config.has_tokens(),
             setup_required: config.validate().is_err(),
             monitor_directory: config.monitor_directory.clone(),
             check_interval_seconds: config.check_interval_seconds,
@@ -687,10 +689,11 @@ fn xunlei_view(config: &XunleiSettings, membership: Membership) -> XunleiView {
 struct XunleiInput {
     #[serde(default)]
     clear_refresh: bool,
+    #[serde(default)]
     access_token: String,
     #[serde(default)]
     refresh_token: String,
-    device_id: String,
+    #[serde(default)]
     client_id: String,
     workers: Option<u8>,
     monitor_directory: String,
@@ -704,7 +707,6 @@ impl XunleiInput {
         let mut settings = XunleiSettings {
             access_token: self.access_token,
             refresh_token: self.refresh_token,
-            device_id: self.device_id,
             client_id: self.client_id,
             workers: self.workers,
             monitor_directory: self.monitor_directory,
@@ -769,6 +771,9 @@ async fn save_xunlei_settings(
     let guard = state.save_lock.clone().lock_owned().await;
     session.require_active().await?;
     let settings = input.merge(&state.settings.borrow().xunlei);
+    if settings.client_id.is_empty() {
+        return Err(AppError(StatusCode::BAD_REQUEST, "missingXunleiClient"));
+    }
     settings
         .validate()
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
@@ -966,7 +971,7 @@ async fn main() -> io::Result<()> {
     }
     let initial = Settings {
         general: storage::load_general(Path::new(DATABASE))?,
-        xunlei: storage::load_xunlei(Path::new(DATABASE))?,
+        xunlei: storage::initialize_xunlei(Path::new(DATABASE))?,
         baidu: storage::load_baidu(Path::new(DATABASE))?,
     };
     let account_access = accounts::load_account_access(Path::new(DATABASE), reset_requested()?)?;
