@@ -5,28 +5,79 @@ use tempfile::tempdir;
 
 #[test]
 fn profile_is_private_and_exclusive() {
+    use download_manager_browser::{ProfileError, SmsLoginError};
     let home = tempdir().unwrap();
     let profile = Profile::open(home.path()).unwrap();
     assert_eq!(
         profile.path().metadata().unwrap().permissions().mode() & 0o777,
         0o700
     );
-    assert!(Profile::open(home.path()).is_err());
+    let busy = Profile::open(home.path()).err().unwrap();
+    assert_eq!(busy, ProfileError::Busy);
+    assert_eq!(SmsLoginError::from(busy), SmsLoginError::ProfileBusy);
     drop(profile);
     assert!(Profile::open(home.path()).is_ok());
 }
 
 #[test]
 fn reject_shared_or_redirected_directory() {
-    assert!(Profile::open(Path::new(".")).is_err());
+    use download_manager_browser::{ProfileError, SmsLoginError};
+    let invalid = Profile::open(Path::new(".")).err().unwrap();
+    assert_eq!(invalid, ProfileError::InvalidPath);
+    assert_eq!(
+        SmsLoginError::from(invalid),
+        SmsLoginError::ProfileUnavailable
+    );
+
     let home = tempdir().unwrap();
+    let missing_parent = home.path().join("missing");
+    let create_err = Profile::open(&missing_parent).err().unwrap();
+    assert_eq!(create_err, ProfileError::CreateFailed);
+    assert_eq!(
+        SmsLoginError::from(create_err),
+        SmsLoginError::ProfileUnavailable
+    );
+
     let path = home.path().join(".download-manager-xunlei");
     std::fs::create_dir(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(Profile::open(home.path()).is_err());
+    let perm_err = Profile::open(home.path()).err().unwrap();
+    assert_eq!(perm_err, ProfileError::InvalidPermissions);
+    assert_eq!(
+        SmsLoginError::from(perm_err),
+        SmsLoginError::ProfileUnavailable
+    );
+
     std::fs::remove_dir(&path).unwrap();
     symlink(home.path(), &path).unwrap();
-    assert!(Profile::open(home.path()).is_err());
+    let symlink_err = Profile::open(home.path()).err().unwrap();
+    assert_eq!(symlink_err, ProfileError::OpenFailed);
+    assert_eq!(
+        SmsLoginError::from(symlink_err),
+        SmsLoginError::ProfileUnavailable
+    );
+}
+
+#[test]
+fn profile_error_mapping_only_marks_busy_as_profile_busy() {
+    use download_manager_browser::{ProfileError, SmsLoginError};
+    assert_eq!(
+        SmsLoginError::from(ProfileError::Busy),
+        SmsLoginError::ProfileBusy
+    );
+    for err in [
+        ProfileError::InvalidPath,
+        ProfileError::CreateFailed,
+        ProfileError::OpenFailed,
+        ProfileError::InspectFailed,
+        ProfileError::InvalidPermissions,
+        ProfileError::LockFailed,
+    ] {
+        let mapped = SmsLoginError::from(err);
+        assert_eq!(mapped, SmsLoginError::ProfileUnavailable);
+        assert_eq!(mapped.error_key(), "xunleiSmsProfileUnavailable");
+        assert!(!mapped.keeps_session());
+    }
 }
 
 #[tokio::test]

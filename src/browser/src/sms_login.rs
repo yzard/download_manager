@@ -6,7 +6,7 @@
 //! SMS verification codes, tokens, or raw provider messages.
 
 use crate::{
-    AuthEndpoint, CaptureBuffer, CapturedCredentials, NETWORK_HEADER_GRACE, Profile,
+    AuthEndpoint, CaptureBuffer, CapturedCredentials, NETWORK_HEADER_GRACE, Profile, ProfileError,
     allowed_api_url, attach_network_capture, build_browser_config, classify_endpoint, poll_state,
     read_storage, state_expression, storage_expression,
 };
@@ -52,6 +52,7 @@ pub enum SmsLoginError {
     BrowserUnavailable,
     BrowserLaunchFailed,
     ProfileBusy,
+    ProfileUnavailable,
     PageLoadFailed,
     InvalidPhone,
     InvalidCode,
@@ -63,6 +64,20 @@ pub enum SmsLoginError {
     CredentialsMissing,
     SessionExpired,
     Timeout,
+}
+
+impl From<ProfileError> for SmsLoginError {
+    fn from(error: ProfileError) -> Self {
+        match error {
+            ProfileError::Busy => Self::ProfileBusy,
+            ProfileError::InvalidPath
+            | ProfileError::CreateFailed
+            | ProfileError::OpenFailed
+            | ProfileError::InspectFailed
+            | ProfileError::InvalidPermissions
+            | ProfileError::LockFailed => Self::ProfileUnavailable,
+        }
+    }
 }
 
 impl SmsLoginError {
@@ -77,6 +92,7 @@ impl SmsLoginError {
             Self::BrowserUnavailable => "xunleiSmsBrowserUnavailable",
             Self::BrowserLaunchFailed => "xunleiSmsBrowserLaunchFailed",
             Self::ProfileBusy => "xunleiSmsProfileBusy",
+            Self::ProfileUnavailable => "xunleiSmsProfileUnavailable",
             Self::PageLoadFailed => "xunleiSmsPageLoadFailed",
             Self::InvalidPhone => "xunleiSmsInvalidPhone",
             Self::InvalidCode => "xunleiSmsInvalidCode",

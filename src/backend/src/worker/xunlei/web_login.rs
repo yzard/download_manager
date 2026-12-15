@@ -11,6 +11,7 @@ use download_manager_browser::{
 };
 use std::{
     env,
+    ffi::OsStr,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     sync::{
@@ -25,6 +26,41 @@ use tokio::{
 };
 
 const SMS_LOGIN_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_CONTAINER_HOME: &str = "/config";
+
+/// Resolve the base directory for `.download-manager-xunlei`, recovering from
+/// `HOME=/` (for example after Alpine `su-exec` drops to a UID without a passwd entry)
+/// when the container config directory exists.
+pub fn resolve_browser_home_from(home: Option<&OsStr>, config_dir: &Path) -> Option<PathBuf> {
+    if let Some(raw) = home.filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(raw);
+        if path != Path::new("/") {
+            return Some(path);
+        }
+    }
+    if config_dir.is_dir() {
+        return Some(config_dir.to_path_buf());
+    }
+    home.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+pub fn resolve_browser_home() -> PathBuf {
+    resolve_browser_home_from(
+        env::var_os("HOME").as_deref(),
+        Path::new(DEFAULT_CONTAINER_HOME),
+    )
+    .unwrap_or_else(|| PathBuf::from(DEFAULT_CONTAINER_HOME))
+}
+
+pub fn open_sms_profile(home: &Path) -> Result<Profile, SmsLoginError> {
+    Profile::open(home).map_err(|err| {
+        eprintln!(
+            "xunlei sms-login: profile_open failed reason={}",
+            err.reason()
+        );
+        SmsLoginError::from(err)
+    })
+}
 
 struct ActiveSmsLogin {
     session: SmsLoginSession,
@@ -61,7 +97,7 @@ impl XunleiSmsLoginManager {
         if let Some(previous) = guard.take() {
             previous.session.close().await;
         }
-        let profile = Profile::open(&self.home).map_err(|_| SmsLoginError::ProfileBusy)?;
+        let profile = open_sms_profile(&self.home)?;
         let (session, result) = SmsLoginSession::start(
             &exe,
             profile,
@@ -222,8 +258,12 @@ pub async fn run(
     let profile = match &options.profile {
         Some(path) => Profile::open_at(path.clone()),
         None => {
-            let home = env::var_os("HOME").ok_or_else(|| io::Error::other("缺少 HOME"))?;
-            Profile::open(Path::new(&home))
+            let home = resolve_browser_home_from(
+                env::var_os("HOME").as_deref(),
+                Path::new(DEFAULT_CONTAINER_HOME),
+            )
+            .ok_or_else(|| io::Error::other("缺少 HOME"))?;
+            Profile::open(&home)
         }
     }
     .map_err(io::Error::other)?;

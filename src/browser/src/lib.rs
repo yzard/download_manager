@@ -102,27 +102,78 @@ pub struct CaptureOutcome {
     pub credentials: Option<CapturedCredentials>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileError {
+    InvalidPath,
+    CreateFailed,
+    OpenFailed,
+    InspectFailed,
+    InvalidPermissions,
+    LockFailed,
+    Busy,
+}
+
+impl ProfileError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::InvalidPath => "专用浏览器目录必须为绝对路径",
+            Self::CreateFailed => "无法创建专用浏览器目录",
+            Self::OpenFailed => "无法打开专用目录",
+            Self::InspectFailed => "无法检查专用目录",
+            Self::InvalidPermissions => "专用目录必须属于当前用户且仅本人可访问",
+            Self::LockFailed => "无法锁定专用浏览器目录",
+            Self::Busy => "浏览器正在使用专用目录，请稍后重试",
+        }
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidPath => "invalid_path",
+            Self::CreateFailed => "create_failed",
+            Self::OpenFailed => "open_failed",
+            Self::InspectFailed => "inspect_failed",
+            Self::InvalidPermissions => "invalid_permissions",
+            Self::LockFailed => "lock_failed",
+            Self::Busy => "busy",
+        }
+    }
+}
+
+impl fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+impl From<ProfileError> for &'static str {
+    fn from(error: ProfileError) -> Self {
+        error.message()
+    }
+}
+
 pub struct Profile {
     path: PathBuf,
     _lock: File,
 }
 
 impl Profile {
-    pub fn open(home: &Path) -> Result<Self> {
+    pub fn open(home: &Path) -> std::result::Result<Self, ProfileError> {
         if !home.is_absolute() {
-            return Err("HOME 必须为绝对路径");
+            return Err(ProfileError::InvalidPath);
         }
         Self::open_at(home.join(".download-manager-xunlei"))
     }
 
-    pub fn open_at(path: PathBuf) -> Result<Self> {
+    pub fn open_at(path: PathBuf) -> std::result::Result<Self, ProfileError> {
         if !path.is_absolute() {
-            return Err("专用浏览器目录必须为绝对路径");
+            return Err(ProfileError::InvalidPath);
         }
         if let Err(err) = DirBuilder::new().mode(0o700).create(&path)
             && err.kind() != std::io::ErrorKind::AlreadyExists
         {
-            return Err("无法创建专用浏览器目录");
+            return Err(ProfileError::CreateFailed);
         }
         use rustix::fs::{Mode, OFlags, open};
         let lock = File::from(
@@ -131,16 +182,18 @@ impl Profile {
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )
-            .map_err(|_| "无法打开专用目录")?,
+            .map_err(|_| ProfileError::OpenFailed)?,
         );
-        let meta = lock.metadata().map_err(|_| "无法检查专用目录")?;
+        let meta = lock.metadata().map_err(|_| ProfileError::InspectFailed)?;
         if meta.uid() != rustix::process::geteuid().as_raw()
             || meta.permissions().mode() & 0o077 != 0
         {
-            return Err("专用目录必须属于当前用户且仅本人可访问");
+            return Err(ProfileError::InvalidPermissions);
         }
-        lock.try_lock()
-            .map_err(|_| "浏览器正在使用专用目录，请稍后重试")?;
+        lock.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => ProfileError::Busy,
+            std::fs::TryLockError::Error(_) => ProfileError::LockFailed,
+        })?;
         Ok(Self { path, _lock: lock })
     }
 

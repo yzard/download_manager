@@ -23,7 +23,20 @@ if [ "$(id -u)" -eq 0 ]; then
         echo "PUID must be a positive UID and PGID must be a valid numeric GID." >&2
         exit 2
     fi
+    target_home=${HOME:-/config}
+    if [ "$target_home" = "/" ]; then
+        target_home=/config
+    fi
+    export DOWNLOAD_MANAGER_HOME="$target_home"
     exec /sbin/su-exec "$run_uid:$run_gid" /bin/sh /entrypoint.sh "$@"
+fi
+
+if [ -n "${DOWNLOAD_MANAGER_HOME:-}" ]; then
+    export HOME="$DOWNLOAD_MANAGER_HOME"
+    unset DOWNLOAD_MANAGER_HOME
+fi
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
+    export HOME=/config
 fi
 
 case "${1:-}" in

@@ -88,6 +88,7 @@ const messages = {
   xunleiSmsBrowserUnavailable: ["容器内未找到 Chromium，无法执行网页短信登录。", "Chromium is unavailable inside the container."],
   xunleiSmsBrowserLaunchFailed: ["无法启动容器内无头浏览器，请查看容器日志。", "Failed to start the headless browser. Check container logs."],
   xunleiSmsProfileBusy: ["另一个登录会话正在使用浏览器，请稍后再试。", "Another sign-in session is using the browser. Try again shortly."],
+  xunleiSmsProfileUnavailable: ["无法准备浏览器专用目录，请检查配置目录的权限和属主并查看容器日志。", "Cannot prepare the browser profile directory. Check config directory permissions and ownership, and see container logs."],
   xunleiSmsPageLoadFailed: ["无法加载迅雷官方登录页，请检查网络连接后重试。", "Could not load the official Xunlei sign-in page. Check network connectivity and try again."],
   xunleiSmsSendFailed: ["发送短信验证码失败，请稍后重试。", "Failed to send the SMS verification code. Try again."],
   xunleiSmsLoginFailed: ["迅雷网页登录失败，请重新获取验证码后再试。", "Xunlei web sign-in failed. Request a new code and try again."],

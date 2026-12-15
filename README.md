@@ -43,7 +43,7 @@ services:
       - /data/downloads/baidu:/downloads
 ```
 
-`/data` 保存 SQLite 数据库，其中存放登录账号、会话哈希、常规设置和百度网盘设置。`/config` 保存 BaiduPCS-Go 的登录状态和续传配置。`/downloads` 是下载输出目录。镜像把 `HOME` 和 `BAIDUPCS_GO_CONFIG_DIR` 固定为 `/config`。
+`/data` 保存 SQLite 数据库，其中存放登录账号、会话哈希、常规设置和百度网盘设置。`/config` 保存 BaiduPCS-Go 的登录状态、续传配置以及无头 Chromium 的迅雷登录配置目录（`/config/.download-manager-xunlei`）。`/downloads` 是下载输出目录。镜像把 `HOME` 和 `BAIDUPCS_GO_CONFIG_DIR` 固定为 `/config`，并在 `su-exec` 降权后保持 `HOME` 指向配置目录。
 
 以下命令使用 NAS 上已有的 UID `1002` 和 GID `1003`。
 

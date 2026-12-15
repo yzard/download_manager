@@ -23,7 +23,7 @@ use std::{
     collections::BTreeMap,
     env,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 use storage::accounts;
@@ -803,9 +803,9 @@ fn sms_error_response(error: download_manager_browser::SmsLoginError) -> AppErro
         SmsLoginError::InvalidPhone | SmsLoginError::InvalidCode => StatusCode::BAD_REQUEST,
         SmsLoginError::SessionExpired | SmsLoginError::ProfileBusy => StatusCode::CONFLICT,
         SmsLoginError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-        SmsLoginError::BrowserUnavailable | SmsLoginError::BrowserLaunchFailed => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        SmsLoginError::BrowserUnavailable
+        | SmsLoginError::BrowserLaunchFailed
+        | SmsLoginError::ProfileUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         SmsLoginError::PageLoadFailed
         | SmsLoginError::VerificationRequired
         | SmsLoginError::CodeRejected
@@ -1230,9 +1230,7 @@ async fn main() -> io::Result<()> {
     let xunlei_provider = Xunlei::new(settings.clone(), save_lock.clone(), Path::new(DATABASE));
     let maintenance = tokio::spawn(xunlei_provider.clone().maintain());
     let (xunlei, xl_worker) = worker::spawn(xunlei_provider.clone(), updates);
-    let browser_home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/config"));
+    let browser_home = worker::xunlei::web_login::resolve_browser_home();
     let xunlei_sms_login = XunleiSmsLoginManager::new(browser_home, launch_options);
     let state = AppState {
         xunlei: xunlei_provider,

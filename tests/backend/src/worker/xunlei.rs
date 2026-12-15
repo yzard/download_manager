@@ -1425,11 +1425,19 @@ async fn sms_login_routes_enforce_auth_csrf_and_strict_payloads() {
         ),
         (SmsLoginError::ProfileBusy, axum::http::StatusCode::CONFLICT),
         (
+            SmsLoginError::ProfileUnavailable,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
             SmsLoginError::RateLimited,
             axum::http::StatusCode::TOO_MANY_REQUESTS,
         ),
         (
             SmsLoginError::BrowserUnavailable,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            SmsLoginError::BrowserLaunchFailed,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
         ),
         (
@@ -1447,4 +1455,142 @@ async fn sms_login_routes_enforce_auth_csrf_and_strict_payloads() {
     }
 
     server.abort();
+}
+
+#[test]
+fn xunlei_sms_browser_home_resolution_and_profile_errors() {
+    use crate::worker::xunlei::web_login::{open_sms_profile, resolve_browser_home_from};
+    use download_manager_browser::SmsLoginError;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("config");
+    fs::create_dir(&config_dir).unwrap();
+    let missing_config = temp.path().join("no-config");
+
+    // Non-root HOME is preserved.
+    assert_eq!(
+        resolve_browser_home_from(Some(OsStr::new("/custom/home")), &config_dir),
+        Some(PathBuf::from("/custom/home"))
+    );
+    // HOME=/ (as reset by Alpine su-exec for numeric UIDs) falls back to config_dir when present.
+    assert_eq!(
+        resolve_browser_home_from(Some(OsStr::new("/")), &config_dir),
+        Some(config_dir.clone())
+    );
+    assert_eq!(
+        resolve_browser_home_from(None, &config_dir),
+        Some(config_dir.clone())
+    );
+    assert_eq!(
+        resolve_browser_home_from(Some(OsStr::new("")), &config_dir),
+        Some(config_dir.clone())
+    );
+    // Outside containers where /config does not exist, HOME=/ is not rewritten to a nonexistent path.
+    assert_eq!(
+        resolve_browser_home_from(Some(OsStr::new("/")), &missing_config),
+        Some(PathBuf::from("/"))
+    );
+    assert_eq!(resolve_browser_home_from(None, &missing_config), None);
+
+    // Only an active lock produces ProfileBusy; setup/permission errors produce ProfileUnavailable.
+    let held = open_sms_profile(&config_dir).unwrap();
+    assert_eq!(
+        open_sms_profile(&config_dir).err(),
+        Some(SmsLoginError::ProfileBusy)
+    );
+    drop(held);
+
+    assert_eq!(
+        open_sms_profile(&missing_config).err(),
+        Some(SmsLoginError::ProfileUnavailable)
+    );
+    assert_eq!(
+        open_sms_profile(Path::new("relative")).err(),
+        Some(SmsLoginError::ProfileUnavailable)
+    );
+
+    let bad_perm_home = temp.path().join("bad-perm");
+    fs::create_dir(&bad_perm_home).unwrap();
+    let profile_dir = bad_perm_home.join(".download-manager-xunlei");
+    fs::create_dir(&profile_dir).unwrap();
+    fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        open_sms_profile(&bad_perm_home).err(),
+        Some(SmsLoginError::ProfileUnavailable)
+    );
+}
+
+#[test]
+fn docker_entrypoint_restores_home_after_su_exec() {
+    use std::process::Command;
+
+    let entrypoint = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docker/entrypoint.sh");
+    let syntax = Command::new("/bin/sh")
+        .arg("-n")
+        .arg(&entrypoint)
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "entrypoint syntax check failed: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    let script = fs::read_to_string(&entrypoint).unwrap();
+    let patched = script.replace(
+        "exec /usr/local/bin/download_manager",
+        "printf 'HOME=%s|DM_HOME=%s\\n' \"${HOME:-}\" \"${DOWNLOAD_MANAGER_HOME:-}\"; exit 0; :",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let test_script = temp.path().join("entrypoint.sh");
+    fs::write(&test_script, patched).unwrap();
+
+    // Simulates the post-su-exec re-exec where su-exec overwrote HOME=/ while preserving DOWNLOAD_MANAGER_HOME.
+    let restored = Command::new("/bin/sh")
+        .arg(&test_script)
+        .arg("serve")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/")
+        .env("DOWNLOAD_MANAGER_HOME", "/config")
+        .output()
+        .unwrap();
+    assert!(restored.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&restored.stdout).trim(),
+        "HOME=/config|DM_HOME="
+    );
+
+    // Custom configured HOME is also restored and DOWNLOAD_MANAGER_HOME is unset.
+    let custom = Command::new("/bin/sh")
+        .arg(&test_script)
+        .arg("serve")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/")
+        .env("DOWNLOAD_MANAGER_HOME", "/custom-config")
+        .output()
+        .unwrap();
+    assert!(custom.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&custom.stdout).trim(),
+        "HOME=/custom-config|DM_HOME="
+    );
+
+    // Direct non-root invocation with HOME=/ defaults to /config.
+    let fallback = Command::new("/bin/sh")
+        .arg(&test_script)
+        .arg("serve")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/")
+        .output()
+        .unwrap();
+    assert!(fallback.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&fallback.stdout).trim(),
+        "HOME=/config|DM_HOME="
+    );
 }
