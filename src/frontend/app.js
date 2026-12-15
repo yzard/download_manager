@@ -199,7 +199,7 @@ async function submitJson(path, payload) {
     response = await postJson(path, payload);
     if (response.status === 401 && session?.username) {
       await refreshSession("sessionExpired", true);
-      if (session?.username) response = await postJson(path, payload);
+      if (session?.username && !payload?.refresh_token?.trim()) response = await postJson(path, payload);
     }
   } catch {
     throw new Error("requestFailed");
@@ -258,6 +258,8 @@ document.querySelector("#logout").addEventListener("click", async () => {
 function resetSettingsForms() {
   for (const settingsForm of [generalForm, ...Object.values(providers)]) {
     settingsForm.reset();
+    const result = settingsForm.querySelector(".refresh-result");
+    if (result) { result.classList.remove("refresh-error"); showMessage(result, ""); }
     showMessage(settingsForm.querySelector(".error"), "");
     settingsForm.querySelector('[data-text="settingsSaved"]').hidden = true;
   }
@@ -363,7 +365,10 @@ for (const [provider, form] of Object.entries(providers)) {
       for (const token of form.querySelectorAll('input[type="password"]')) {
         token.value = "";
       }
-      if (provider === "xunlei") form.elements.clear_refresh.checked = false;
+      if (provider === "xunlei") {
+        form.elements.clear_refresh.checked = false;
+        showMessage(form.querySelector(".refresh-result"), "");
+      }
       updateCredentialFields(provider, current[provider]);
       downloadStatus.files = downloadStatus.files.filter((row) => row.provider !== provider);
       renderDownloads();
@@ -392,9 +397,26 @@ for (const [provider, form] of Object.entries(providers)) {
       }
       payload.workers = Number(payload.workers);
     }
-    const response = await submitJson(`/api/v1/${provider}/save-settings`, {...payload, ...options});
+    const verifying = provider === "xunlei" && Boolean(payload.refresh_token.trim());
+    const result = form.querySelector(".refresh-result");
+    let response;
+    if (result) { result.classList.remove("refresh-error"); showMessage(result, ""); }
+    if (verifying) {
+      if (payload.access_token.trim() || payload.clear_refresh) throw new Error("xunleiRefreshOnly");
+      showMessage(result, "xunleiValidating");
+      form.elements.refresh_token.value = "";
+    }
+    try {
+      response = await submitJson(`/api/v1/${provider}/save-settings`, {...payload, ...options});
+    } catch (failure) {
+      if (!verifying) throw failure;
+      showMessage(result, text(failure.message) ? failure.message : "requestFailed");
+      result.classList.add("refresh-error");
+      return false;
+    }
     if (provider === "xunlei") {
       current.xunlei = await response.json();
+      if (verifying) showMessage(result, "xunleiVerified");
       form.elements.clear_refresh.checked = false;
       renderCloudLogin();
     }

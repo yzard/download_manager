@@ -99,7 +99,11 @@ impl Mock {
                         _ => "abc".into_response(),
                     };
                 }
-                Json(replies.lock().unwrap().pop_front().unwrap_or(Value::Null)).into_response()
+                let reply=replies.lock().unwrap().pop_front().unwrap_or(Value::Null);
+                if reply["test_http_status"]==400 {
+                    return (axum::http::StatusCode::BAD_REQUEST,Json(reply)).into_response();
+                }
+                Json(reply).into_response()
             }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -864,4 +868,80 @@ async fn refresh_only_login_replaces_unbound_bearer_and_pins_verified_account() 
         mock.requests.lock().unwrap().as_slice(),
         ["POST /auth/token", "GET /user/me"]
     );
+}
+
+#[tokio::test]
+async fn refresh_login_verifies_before_replacing_credentials() {
+    let mock = Mock::new(vec![grant(), json!({"id":"account"})]).await;
+    let mut old = credentials();
+    old.refresh_token = "old".into();
+    old.access_token.clear();
+    old.account_id = None;
+    let provider = login_provider(&mock, old.clone());
+    let mut candidate = credentials();
+    candidate.account_id = None;
+    candidate.access_token.clear();
+    provider
+        .login_with_client(&old, &mut candidate, mock.session.api.clone())
+        .await
+        .unwrap();
+    assert_eq!(candidate.access_token, "new");
+    assert_eq!(candidate.refresh_token, "rotated");
+    assert_eq!(candidate.account_id.as_deref(), Some("account"));
+    assert!(candidate.expires_at.unwrap() > crate::auth::now().unwrap() + 3500);
+    assert_eq!(candidate.auth_version, old.auth_version + 1);
+    assert!(provider.latest(old.auth_version).unwrap() == old);
+    assert_eq!(
+        mock.requests.lock().unwrap().as_slice(),
+        ["POST /auth/token", "GET /user/me"]
+    );
+}
+
+#[tokio::test]
+async fn refresh_login_preserves_previous_session_and_reports_safe_errors() {
+    for (responses, key) in [
+        (
+            vec![
+                json!({"test_http_status":400,"error":"invalid_grant","error_description":"sensitive"}),
+            ],
+            "xunleiGrantRejected",
+        ),
+        (
+            vec![json!({"error":"invalid_client"})],
+            "xunleiClientRejected",
+        ),
+        (vec![json!({"error_code":9})], "xunleiVerification"),
+        (vec![grant(), json!({"id":"other"})], "xunleiWrongAccount"),
+        (
+            vec![grant(), json!({"error_code":16})],
+            "xunleiLookupFailed",
+        ),
+        (
+            vec![json!({"access_token":"","expires_in":0})],
+            "xunleiInvalidResponse",
+        ),
+    ] {
+        let mock = Mock::new(responses).await;
+        let mut old = credentials();
+        old.refresh_token = "previous".into();
+        let db = mock._dir.path().join("login.sqlite3");
+        crate::storage::save_xunlei(&db, &old).unwrap();
+        let provider = login_provider(&mock, old.clone());
+        let mut candidate = credentials();
+        assert!(
+            matches!(provider.login_with_client(&old,&mut candidate,mock.session.api.clone()).await,Err(reason) if reason==key)
+        );
+        assert!(candidate == credentials());
+        assert!(provider.latest(0).unwrap() == old);
+        assert!(crate::storage::load_xunlei(&db).unwrap() == old);
+        assert_eq!(
+            mock.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("POST"))
+                .count(),
+            1
+        );
+    }
 }

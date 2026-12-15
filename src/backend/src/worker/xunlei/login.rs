@@ -37,6 +37,60 @@ pub(super) fn login_required() -> io::Error {
     io::Error::other(FailureReason::LoginRequired)
 }
 
+enum GrantError {
+    Client,
+    Rejected,
+    Verification,
+    Account,
+    Lookup(io::Error),
+    Other(io::Error),
+}
+
+impl From<io::Error> for GrantError {
+    fn from(error: io::Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl GrantError {
+    fn rejected(status: u16, data: &Value) -> Self {
+        match data["error"].as_str() {
+            Some("invalid_client" | "unauthorized_client") => Self::Client,
+            Some("captcha_invalid" | "captcha_required") => Self::Verification,
+            _ if data["error_code"] == 9 => Self::Verification,
+            Some("invalid_grant" | "invalid_token") => Self::Rejected,
+            _ if matches!(status, 400 | 401 | 403) => Self::Rejected,
+            _ => Self::Other(invalid()),
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Client => "xunleiClientRejected",
+            Self::Rejected => "xunleiGrantRejected",
+            Self::Verification => "xunleiVerification",
+            Self::Account => "xunleiWrongAccount",
+            Self::Lookup(_) => "xunleiLookupFailed",
+            Self::Other(e)
+                if matches!(
+                    FailureReason::from(e),
+                    FailureReason::Network | FailureReason::Timeout
+                ) =>
+            {
+                "xunleiLoginNetwork"
+            }
+            Self::Other(_) => "xunleiInvalidResponse",
+        }
+    }
+
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Other(error) | Self::Lookup(error) => error,
+            _ => login_required(),
+        }
+    }
+}
+
 impl Xunlei {
     pub fn new(
         settings: watch::Sender<Settings>,
@@ -208,44 +262,98 @@ impl Xunlei {
         result
     }
 
+    // Validate user-supplied credentials without installing them in the queue.
+    // Only the authenticated settings handler may commit the verified candidate.
+    pub async fn login_refresh(
+        &self,
+        previous: &XunleiSettings,
+        config: &mut XunleiSettings,
+    ) -> Result<Membership, &'static str> {
+        let client = api::client(config).map_err(|_| "invalidXunleiTokens")?;
+        self.login_with_client(previous, config, client).await
+    }
+
+    pub(super) async fn login_with_client(
+        &self,
+        previous: &XunleiSettings,
+        config: &mut XunleiSettings,
+        client: Client,
+    ) -> Result<Membership, &'static str> {
+        let _guard = self.renewal.lock().await;
+        if self.settings.borrow().xunlei != *previous {
+            return Err("downloadChanged");
+        }
+        let mut candidate = config.clone();
+        candidate.account_id = previous.account_id.clone();
+        candidate.auth_version = previous.auth_version.wrapping_add(1);
+        candidate.captcha_token.clear();
+        let membership = self
+            .verify_grant(&mut candidate, client)
+            .await
+            .map_err(|err| err.message())?;
+        *config = candidate;
+        Ok(membership)
+    }
+
     async fn request_grant(
         &self,
         mut config: XunleiSettings,
         client: Client,
     ) -> io::Result<XunleiSettings> {
         let previous = config.clone();
-        let response = api::captcha(
-            client.post(format!("{}/auth/token", self.user_api)),
-            &config,
-        )?
-        .json(&serde_json::json!({
-            "client_id":config.client_id,
-            "grant_type":"refresh_token",
-            "refresh_token":config.refresh_token,
-        }))
-        .send()
-        .await
-        .map_err(api::network)?;
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let body = response.json::<Value>().await.unwrap_or_default();
-            let kind = match body["error"].as_str() {
-                Some("invalid_client" | "unauthorized_client") => "client",
-                Some("invalid_grant" | "invalid_token") => "grant",
-                Some("captcha_invalid" | "captcha_required") => "verification",
-                _ => "other",
-            };
-            eprintln!("xunlei grant failed http={status} reason={kind}");
-            return Err(if matches!(status, 400 | 401 | 403) {
-                login_required()
-            } else {
-                invalid()
-            });
+        let membership = match self.verify_grant(&mut config, client).await {
+            Ok(membership) => membership,
+            Err(error) => {
+                // A background refresh may consume a one-use grant. Retain its
+                // replacement on a failed identity lookup, never on mismatch.
+                if matches!(error, GrantError::Lookup(_))
+                    && previous.refresh_token != config.refresh_token
+                {
+                    let mut retry = previous;
+                    retry.refresh_token = config.refresh_token;
+                    self.persist(retry).await?;
+                }
+                return Err(error.into_io());
+            }
+        };
+        self.persist(config.clone()).await?;
+        self.membership.send_modify(|old| {
+            *old = Membership {
+                mode: old.mode,
+                ..membership
+            }
+        });
+        Ok(config)
+    }
+
+    async fn verify_grant(
+        &self,
+        config: &mut XunleiSettings,
+        client: Client,
+    ) -> Result<Membership, GrantError> {
+        let response = api::captcha(client.post(format!("{}/auth/token", self.user_api)), config)?
+            .json(&serde_json::json!({
+                "client_id":config.client_id,
+                "grant_type":"refresh_token",
+                "refresh_token":config.refresh_token,
+            }))
+            .send()
+            .await
+            .map_err(api::network)?;
+        let status = response.status();
+        let data = response
+            .json::<Value>()
+            .await
+            .map_err(|_| GrantError::rejected(status.as_u16(), &Value::Null))?;
+        if !status.is_success()
+            || data.get("error").is_some_and(|v| v != "" && v != "success")
+            || data.get("error_code").is_some_and(|v| v != 0)
+        {
+            return Err(GrantError::rejected(status.as_u16(), &data));
         }
-        let data = api::decode(response).await.map_err(|_| login_required())?;
         let grant: Grant = serde_json::from_value(data).map_err(|_| invalid())?;
         if grant.expires_in <= 0 || grant.access_token.is_empty() {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         config.access_token = grant.access_token;
         if let Some(token) = grant.refresh_token.filter(|t| !t.is_empty()) {
@@ -257,39 +365,17 @@ impl Xunlei {
                 .ok_or_else(invalid)?,
         );
         config.validate().map_err(|_| invalid())?;
-        let request = api::captcha(client.get(format!("{}/user/me", self.user_api)), &config)?
+        let request = api::captcha(client.get(format!("{}/user/me", self.user_api)), config)?
             .bearer_auth(&config.access_token);
-        let me = api::read(request).await.map_err(api::ReadError::into_io);
-        let (account, membership) = match me.and_then(|data| {
-            Ok((
-                api::account(&data)?,
-                Membership::parse(&data, config.auth_version),
-            ))
-        }) {
-            Ok(id) => id,
-            Err(error) => {
-                // The refresh token may already have rotated. Keep it for another
-                // attempt, without enabling an unverified bearer on the active queue.
-                if config.refresh_token != previous.refresh_token {
-                    config.access_token = previous.access_token;
-                    config.expires_at = previous.expires_at;
-                    self.persist(config).await?;
-                }
-                return Err(error);
-            }
-        };
+        let me = api::read(request)
+            .await
+            .map_err(|err| GrantError::Lookup(err.into_io()))?;
+        let account = api::account(&me).map_err(GrantError::Lookup)?;
         if config.account_id.as_ref().is_some_and(|id| *id != account) {
-            return Err(login_required());
+            return Err(GrantError::Account);
         }
         config.account_id = Some(account);
-        self.persist(config.clone()).await?;
-        self.membership.send_modify(|old| {
-            *old = Membership {
-                mode: old.mode,
-                ..membership
-            }
-        });
-        Ok(config)
+        Ok(Membership::parse(&me, config.auth_version))
     }
 
     pub(super) async fn get(

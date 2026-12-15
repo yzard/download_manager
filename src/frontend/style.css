@@ -918,3 +918,7 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
 #xunlei-advanced { margin-top: var(--space-3); font-size: var(--text-sm); }
 #xunlei-advanced summary { cursor: pointer; color: var(--text-muted); }
 #xunlei-advanced summary:hover { color: var(--text); }
+
+.refresh-result:empty { display: none; }
+.refresh-result.refresh-error { color: var(--danger); }
+.refresh-result[data-message="xunleiVerified"] { color: var(--success); }

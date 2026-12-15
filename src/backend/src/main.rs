@@ -768,16 +768,33 @@ async fn save_xunlei_settings(
     session: Session,
     Json(input): Json<XunleiInput>,
 ) -> Result<Json<XunleiView>, AppError> {
-    let guard = state.save_lock.clone().lock_owned().await;
-    session.require_active().await?;
-    let settings = input.merge(&state.settings.borrow().xunlei);
+    let login = !input.refresh_token.trim().is_empty();
+    if login && (input.clear_refresh || !input.access_token.trim().is_empty()) {
+        return Err(AppError(StatusCode::BAD_REQUEST, "xunleiRefreshOnly"));
+    }
+    let previous = state.settings.borrow().xunlei.clone();
+    let mut settings = input.merge(&previous);
     if settings.client_id.is_empty() {
         return Err(AppError(StatusCode::BAD_REQUEST, "missingXunleiClient"));
     }
     settings
         .validate()
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
-    let view = xunlei_view(&settings, state.xunlei.membership(settings.auth_version));
+    let membership = if login {
+        state
+            .xunlei
+            .login_refresh(&previous, &mut settings)
+            .await
+            .map_err(|key| AppError(StatusCode::BAD_GATEWAY, key))?
+    } else {
+        state.xunlei.membership(settings.auth_version)
+    };
+    let guard = state.save_lock.clone().lock_owned().await;
+    session.require_active().await?;
+    if state.settings.borrow().xunlei != previous {
+        return Err(AppError(StatusCode::CONFLICT, "downloadChanged"));
+    }
+    let view = xunlei_view(&settings, membership);
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         storage::save_xunlei(Path::new(DATABASE), &settings).map_err(save_error)?;
