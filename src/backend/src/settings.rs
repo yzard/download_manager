@@ -3,6 +3,39 @@ use std::{fs, io, io::Write, path::Path};
 
 pub const DEFAULT_CHECK_INTERVAL_SECONDS: u32 = 300;
 
+// Preserve the existing single-path API and SQLite field. A newline separates
+// roots, since neither provider accepts control characters in paths.
+pub fn monitor_roots(value: &str) -> impl Iterator<Item = &str> {
+    value.lines().map(str::trim).filter(|line| !line.is_empty())
+}
+
+pub fn normalize_monitors(value: &str) -> String {
+    monitor_roots(value).collect::<Vec<_>>().join("\n")
+}
+
+fn validate_monitors(value: &str, valid: impl Fn(&str) -> bool) -> Result<(), &'static str> {
+    let mut roots = Vec::<&Path>::new();
+    for name in monitor_roots(value) {
+        if !name.starts_with('/') || name.len() > 4096 || !valid(name) {
+            return Err("invalidMonitorDirectory");
+        }
+        let path = Path::new(name);
+        for root in &roots {
+            if root.starts_with(path) || path.starts_with(root) {
+                return Err("overlappingMonitors");
+            }
+            if root.file_name() == path.file_name() {
+                return Err("conflictingMonitors");
+            }
+        }
+        roots.push(path);
+    }
+    if roots.is_empty() {
+        return Err("invalidMonitorDirectory");
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct BaiduSettings {
     pub bduss: String,
@@ -48,17 +81,11 @@ impl BaiduSettings {
         {
             return Err("invalidTokens");
         }
-        if !self.monitor_directory.starts_with('/')
-            || self.monitor_directory.len() > 4096
-            || self.monitor_directory.chars().any(char::is_control)
-            || self
-                .monitor_directory
-                .split('/')
-                .any(|part| matches!(part, "." | ".."))
-            || self.monitor_directory.contains(['*', '?', '[', ']', '\\'])
-        {
-            return Err("invalidMonitorDirectory");
-        }
+        validate_monitors(&self.monitor_directory, |path| {
+            !path.chars().any(char::is_control)
+                && !path.split('/').any(|part| matches!(part, "." | ".."))
+                && !path.contains(['*', '?', '[', ']', '\\'])
+        })?;
         if self.check_interval_seconds == 0 {
             return Err("invalidCheckInterval");
         }
@@ -256,7 +283,7 @@ impl XunleiSettings {
             .strip_prefix("Bearer ")
             .unwrap_or(&self.access_token)
             .to_owned();
-        self.monitor_directory = self.monitor_directory.trim().to_owned();
+        self.monitor_directory = normalize_monitors(&self.monitor_directory);
         let new_identity = self.access_token != old.access_token
             || self.device_id != old.device_id
             || self.client_id != old.client_id;
@@ -335,14 +362,9 @@ impl XunleiSettings {
         if self.check_interval_seconds == 0 {
             return Err("invalidCheckInterval");
         }
-        let path = &self.monitor_directory;
-        if path.len() > 4096
-            || !path.starts_with('/')
-            || (path != "/" && !path[1..].split('/').all(Self::valid_name))
-        {
-            return Err("invalidMonitorDirectory");
-        }
-        Ok(())
+        validate_monitors(&self.monitor_directory, |path| {
+            path == "/" || path[1..].split('/').all(Self::valid_name)
+        })
     }
 
     pub fn valid_name(name: &str) -> bool {

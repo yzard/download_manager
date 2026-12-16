@@ -8,7 +8,9 @@ const providers = {
   xunlei: document.querySelector("#xunlei-form"),
 };
 for (const [provider, form] of Object.entries(providers)) {
-  form.querySelector("legend").after(document.querySelector("#cloud-login").content.cloneNode(true));
+  const login = document.querySelector("#cloud-login").content.cloneNode(true);
+  if (provider === "xunlei") login.querySelector('[data-text="login"]').remove();
+  form.querySelector("legend").after(login);
   const fields = document.querySelector("#provider-options").content.cloneNode(true);
   for (const node of fields.querySelectorAll("[id]")) node.id = node.id.replace("provider-", provider + "-");
   for (const node of fields.querySelectorAll("[aria-describedby]")) {
@@ -24,8 +26,9 @@ const pendingActions = new Set();
 const empty = document.querySelector("#empty");
 const emptyState = document.querySelector("#empty-state");
 const status = document.querySelector("#service-status");
-const nextCheck = document.querySelector("#next-check");
-const monitor = document.querySelector("#monitor-directory");
+const providerList = document.querySelector("#provider-list");
+const loginTabs = [...providers.xunlei.querySelectorAll('[role="tab"]')];
+const manualPanel = document.querySelector("#xunlei-advanced");
 const downloadFilter = document.querySelector("#download-filter");
 const loginPanel = document.querySelector("#login-panel");
 const loginForm = document.querySelector("#login-form");
@@ -103,12 +106,55 @@ function showMessage(element, key) {
   element.textContent = text(key) || "";
 }
 
-function showPhase(key, phase, nextAt) {
+function showPhase(key, phase) {
+  status.hidden = false;
   status.dataset.phase = phase;
   showMessage(status, key);
-  nextCheck.hidden = !(Number.isFinite(nextAt) && ["idle", "download_failed", "login_failed"].includes(phase));
-  if (!nextCheck.hidden) {
-    nextCheck.textContent = text("nextCheck").replace("{time}", () => formatCheckTime(nextAt));
+  providerList.hidden = true;
+}
+
+function monitorPaths(value) {
+  return (value || "").split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+function renderProviders() {
+  status.hidden = true;
+  providerList.hidden = false;
+  for (const [provider, config] of Object.entries(current)) {
+    const queue = downloadStatus.queues.find((entry) => entry.provider === provider);
+    let card = providerList.querySelector('[data-provider="' + provider + '"]');
+    if (!card) {
+      card = document.querySelector("#provider-status").content.firstElementChild.cloneNode(true);
+      card.dataset.provider = provider;
+      providerList.append(card);
+    }
+    card.querySelector("h3").textContent = text(provider);
+    const state = config.has_tokens ? queue?.login_state || "unknown" : "signed_out";
+    const login = card.querySelector(".cloud-state");
+    login.dataset.state = state;
+    login.textContent = text("cloud_" + state);
+    const phase = config.setup_required ? "setup" : queue?.phase || "connecting";
+    const pill = card.querySelector(".status-pill");
+    pill.dataset.phase = phase;
+    const label = text("phase_" + phase) || text("connecting");
+    if (pill.textContent !== label) pill.textContent = label;
+    const interval = card.querySelector(".drive-interval");
+    interval.hidden = config.setup_required;
+    interval.textContent = text("scanInterval").replace("{seconds}", config.check_interval_seconds);
+    const next = card.querySelector(".next-check");
+    next.hidden = config.setup_required || phase === "checking" || !Number.isFinite(queue?.next_check_at);
+    next.textContent = next.hidden ? "" : text("nextCheck").replace("{time}", formatCheckTime(queue.next_check_at));
+    const paths = card.querySelector(".drive-paths");
+    if (paths.dataset.value !== config.monitor_directory) {
+      paths.dataset.value = config.monitor_directory;
+      paths.replaceChildren(...monitorPaths(config.monitor_directory).map((path) => {
+        const node = document.createElement("code");
+        node.textContent = path;
+        return node;
+      }));
+      paths.hidden = !paths.childElementCount;
+    }
+    paths.setAttribute("aria-label", text("monitorDirectory"));
   }
 }
 
@@ -164,8 +210,7 @@ function showSession(next, message) {
     emptyState.hidden = false;
     showMessage(empty, "connectingDownloads");
     showPhase("connecting", "connecting");
-    monitor.textContent = "";
-    monitor.title = "";
+    providerList.replaceChildren();
     renderSummary([], 0, false);
   }
 }
@@ -224,19 +269,21 @@ async function submitJson(path, payload) {
 function bindForm(form, onSubmit) {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const buttons = form.querySelectorAll('button[type="submit"], .cloud-login button');
+    const buttons = form.querySelectorAll('button[type="submit"]:enabled, .cloud-login button, [role="tab"]');
     const message = form.querySelector(".error");
     for (const button of buttons) button.disabled = true;
+    if (form === providers.xunlei) renderSmsControls();
     showMessage(message, "");
     const saved = form.querySelector('[data-text="settingsSaved"]');
     if (saved) saved.hidden = true;
     try {
-      if (await onSubmit(Object.fromEntries(new FormData(form))) === false) return;
+      if (await onSubmit(Object.fromEntries(new FormData(form)), event.submitter) === false) return;
       if (saved) saved.hidden = false;
     } catch (failure) {
       showMessage(message, text(failure.message) ? failure.message : "requestFailed");
     } finally {
       for (const button of buttons) button.disabled = false;
+      if (form === providers.xunlei) renderSmsControls();
       if (dialog.open && current) renderCloudLogin();
     }
   });
@@ -287,10 +334,12 @@ function renderSmsControls() {
     clearSmsCooldown();
     xunleiSmsSend.textContent = text("xunleiSmsSend");
   }
+  const saving = providers.xunlei.querySelector(".primary").disabled;
+  for (const tab of loginTabs) tab.disabled = smsBusy || saving;
   xunleiSmsPhone.disabled = smsBusy;
   xunleiSmsCode.disabled = smsBusy;
-  xunleiSmsSend.disabled = smsBusy || remaining > 0;
-  xunleiSmsVerify.disabled = smsBusy || !smsActive;
+  xunleiSmsSend.disabled = saving || smsBusy || remaining > 0;
+  xunleiSmsVerify.disabled = saving || smsBusy || !smsActive;
 }
 
 function startSmsCooldown(seconds) {
@@ -315,7 +364,30 @@ function resetSmsLogin(cancelServer = false) {
   }
 }
 
+function selectLoginTab(selected) {
+  for (const tab of loginTabs) {
+    const active = selected === tab;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
+  }
+  for (const field of manualPanel.querySelectorAll("input, button")) field.disabled = manualPanel.hidden;
+}
+
+loginTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => selectLoginTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    const target = {ArrowLeft: 1 - index, ArrowRight: 1 - index, Home: 0, End: 1}[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    loginTabs[target].click();
+    loginTabs[target].focus();
+  });
+});
+selectLoginTab(loginTabs[0]);
+
 function resetSettingsForms(cancelServer = false) {
+  selectLoginTab(loginTabs[0]);
   resetSmsLogin(cancelServer);
   for (const settingsForm of [generalForm, ...Object.values(providers)]) {
     settingsForm.reset();
@@ -341,7 +413,6 @@ function updateCredentialFields(provider, config) {
     for (const field of form.querySelectorAll('input[type="password"]')) field.required = !config.has_tokens;
     showMessage(form.querySelector("#settings-description"), config.has_tokens ? "keepTokens" : "enterTokens");
   } else {
-    form.querySelector("details").open = false;
     showMessage(form.querySelector("#xunlei-description"), config.auto_refresh ? "xunleiSaved" : "xunleiSimple");
   }
 }
@@ -356,7 +427,9 @@ function renderCloudLogin() {
     label.dataset.state = state;
     label.textContent = text("cloud_" + state) + (checked
       ? " · " + text("cloudChecked").replace("{time}", new Date(checked * 1000).toLocaleTimeString(language)) : "");
-    form.querySelector(".cloud-login [data-text=logout]").disabled = !configured || form.querySelector(".primary").disabled;
+    const logout = form.querySelector(".cloud-login [data-text=logout]");
+    logout.hidden = !configured;
+    logout.disabled = !configured || form.querySelector(".primary").disabled;
   }
   const config = current.xunlei;
   const member = config.membership;
@@ -377,6 +450,7 @@ function renderCloudLogin() {
   if (refreshResult && failed && !refreshResult.classList.contains("refresh-error")) {
     showMessage(refreshResult, "");
   }
+  status.hidden = !config.has_tokens;
   const renewalState = !config.auto_refresh ? "xunleiManual"
     : config.renewal_error?.kind === "login_required" ? "xunleiRejected"
     : config.renewal_error ? "xunleiRetry"
@@ -455,33 +529,40 @@ for (const [provider, form] of Object.entries(providers)) {
       showMessage(message, text(failure.message) ? failure.message : "requestFailed");
     } finally {
       for (const button of buttons) button.disabled = false;
+      if (form === providers.xunlei) { selectLoginTab(loginTabs[0]); renderSmsControls(); }
       if (current) renderCloudLogin();
     }
   });
-  bindForm(form, async (payload) => {
+  bindForm(form, async (payload, submitter) => {
     const options = {
-      monitor_directory: payload.monitor_directory.trim(),
+      monitor_directory: monitorPaths(payload.monitor_directory).join("\n"),
       check_interval_seconds: Number(payload.check_interval_seconds),
       delete_after_download: form.elements.delete_after_download.checked,
       delete_on_remove: form.elements.delete_on_remove.checked,
     };
+    let verifying = false;
     if (provider === "xunlei") {
-      payload.clear_refresh = form.elements.clear_refresh.checked;
-      const changesLogin = [payload.access_token, payload.client_id].some((value) => value.trim());
-      if (changesLogin && current.xunlei.auto_refresh && !payload.refresh_token.trim() && !payload.clear_refresh
-          && !confirm(text("xunleiReplace"))) return false;
-      if (!current.xunlei.has_client && !payload.client_id.trim()) {
-        form.querySelector("details").open = true;
-        throw new Error("missingXunleiClient");
-      }
+      if (smsBusy) return false;
       payload.workers = Number(payload.workers);
+      if (manualPanel.hidden) {
+        if (!current.xunlei.has_tokens) throw new Error("loginFirst");
+      } else {
+        payload.clear_refresh = form.elements.clear_refresh.checked;
+        const refresh = Boolean(payload.refresh_token.trim());
+        const temporary = Boolean(payload.access_token.trim());
+        verifying = refresh || temporary;
+        if (!verifying && (submitter?.id === "manual-login" || payload.client_id.trim() || !current.xunlei.has_tokens)) {
+          throw new Error("invalidXunleiTokens");
+        }
+        if (!current.xunlei.has_client && !payload.client_id.trim()) throw new Error("missingXunleiClient");
+        if (refresh && (temporary || payload.clear_refresh)) throw new Error("xunleiRefreshOnly");
+        if (temporary && current.xunlei.auto_refresh && !confirm(text("xunleiReplace"))) return false;
+      }
     }
-    const verifying = provider === "xunlei" && Boolean(payload.refresh_token.trim());
     const result = form.querySelector(".refresh-result");
     let response;
     if (result) { result.classList.remove("refresh-error"); showMessage(result, ""); }
     if (verifying) {
-      if (payload.access_token.trim() || payload.clear_refresh) throw new Error("xunleiRefreshOnly");
       showMessage(result, "xunleiValidating");
     }
     try {
@@ -494,14 +575,17 @@ for (const [provider, form] of Object.entries(providers)) {
     }
     if (provider === "xunlei") {
       current.xunlei = await response.json();
-      if (verifying) showMessage(result, "xunleiVerified");
+      if (verifying) {
+        resetSmsLogin(true);
+        showMessage(result, "xunleiVerified");
+      }
       form.elements.clear_refresh.checked = false;
       renderCloudLogin();
     }
     Object.assign(current[provider], options, {has_tokens: true, setup_required: false});
     const queue = downloadStatus?.queues.find((entry) => entry.provider === provider);
     if (queue) Object.assign(queue, {delete_on_remove: options.delete_on_remove, login_state: "checking", checked_at: null, phase: "checking"});
-    for (const token of form.querySelectorAll('input[type="password"]')) {
+    for (const token of form.querySelectorAll('input[type="password"]:enabled')) {
       token.value = "";
       token.required = false;
     }
@@ -812,6 +896,16 @@ function enableColumnResizing() {
   }
 
   const widths = {};
+  const resizeColumns = [];
+  const fit = new ResizeObserver(() => {
+    const available = table.parentElement.clientWidth;
+    if (!available) return;
+    const fixed = Number.parseInt(defaults.getPropertyValue("--task-actions-width"), 10);
+    const preferred = resizeColumns.reduce((sum, col) => sum + col.preferred, fixed);
+    const compact = resizeColumns.reduce((sum, col) => sum + col.compact, fixed);
+    const ratio = Math.max(0, Math.min(1, (available - compact) / (preferred - compact)));
+    for (const col of resizeColumns) col.setWidth(Math.floor(col.compact + ratio * (col.preferred - col.compact)));
+  });
   function persistWidths() {
     try {
       localStorage.setItem(storageKey, JSON.stringify(widths));
@@ -842,12 +936,16 @@ function enableColumnResizing() {
     }
 
     const savedWidth = storedWidths?.[column];
-    setWidth(Number.isFinite(savedWidth) ? savedWidth : Number.parseInt(defaults.getPropertyValue(property), 10));
+    const preferred = Number.parseInt(defaults.getPropertyValue(property), 10);
+    const compact = {source: 110, file: 164, size: 96, progress: 164, speed: 112, status: 120}[column];
+    resizeColumns.push({setWidth, preferred, compact});
+    setWidth(Number.isFinite(savedWidth) ? savedWidth : preferred);
 
     let drag;
     handle.addEventListener("pointerdown", (event) => {
       if (event.button !== 0 || drag) return;
       event.preventDefault();
+      fit.disconnect();
       handle.setPointerCapture(event.pointerId);
       drag = {pointer: event.pointerId, x: event.clientX, width: widths[column]};
     });
@@ -862,10 +960,12 @@ function enableColumnResizing() {
     handle.addEventListener("keydown", (event) => {
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
       event.preventDefault();
+      fit.disconnect();
       setWidth(widths[column] + (event.key === "ArrowRight" ? 10 : -10));
       persistWidths();
     });
   }
+  if (!storedWidths) fit.observe(table.parentElement);
 }
 
 function renderSummary(pending, downloaded, showCompleted) {
@@ -888,17 +988,7 @@ function renderSummary(pending, downloaded, showCompleted) {
 
 function renderDownloads() {
   if (!current || !downloadStatus) return;
-  const queues = downloadStatus.queues.filter((entry) => !current[entry.provider]?.setup_required);
-  const queue = ["login_failed", "download_failed", "downloading", "checking", "idle"]
-    .map((phase) => queues.find((entry) => entry.phase === phase)).find(Boolean) ?? downloadStatus.queues[0];
-  const phase = "phase_" + queue?.phase;
-  if (text(phase)) showPhase(phase, queue.phase, queue.next_check_at);
-  else showPhase("starting", "connecting");
-  monitor.textContent = queues.map((entry) => {
-    const label = text(entry.provider) + " " + current[entry.provider].monitor_directory;
-    return queues.length > 1 ? label + " · " + text("phase_" + entry.phase) : label;
-  }).join("  /  ") || text("noMonitorDirectory");
-  monitor.title = monitor.textContent;
+  renderProviders();
   const pending = downloadStatus.files.filter((file) => !file.completion);
   const showCompleted = filterValue() === "all";
   renderSummary(pending, downloadStatus.files.length - pending.length, showCompleted);

@@ -166,7 +166,7 @@ body {
 h1, h2, h3, p { margin: 0; }
 small { display: block; }
 svg { flex: none; }
-main { max-width: 1320px; margin: 0 auto; padding: 0 var(--space-6) var(--space-10); }
+main { max-width: 1632px; margin: 0 auto; padding: 0 var(--space-6) var(--space-10); }
 .visually-hidden {
   position: absolute !important;
   width: 1px; height: 1px;
@@ -199,7 +199,7 @@ button {
 button:hover:not(:disabled) { background: var(--surface-3); }
 button:active:not(:disabled) { transform: translateY(.5px); }
 button:disabled { opacity: .5; cursor: not-allowed; }
-button:focus-visible, input:focus-visible, select:focus-visible, .column-resize:focus-visible {
+button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, .column-resize:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--focus);
 }
@@ -276,33 +276,31 @@ button svg { width: 18px; height: 18px; }
   gap: var(--space-4);
   padding: var(--space-5) var(--space-6) var(--space-4);
 }
-.panel-title { min-width: 0; }
-.panel-title h2 { font-size: var(--text-lg); font-weight: 650; letter-spacing: -.01em; }
-.monitor-path {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  margin-top: 6px;
-  font-size: var(--text-sm);
-  color: var(--text-muted);
+#downloads-panel {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-4);
 }
-.monitor-path svg { width: 16px; height: 16px; color: var(--text-subtle); }
-#monitor-directory {
-  max-width: 56ch;
-  padding: 1px var(--space-2);
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  color: var(--text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  background: var(--surface-3);
-  border-radius: var(--radius-sm);
+#downloads-panel h2 { font-size: var(--text-lg); font-weight: 650; letter-spacing: -.01em; }
+.provider-sidebar { padding: var(--space-5); }
+#service-status { margin-top: var(--space-3); }
+.drive { padding-top: var(--space-4); min-width: 0; }
+.drive + .drive { margin-top: var(--space-5); border-top: 1px solid var(--border); }
+.drive-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.drive-heading h3 { font-size: var(--text-md); }
+.drive-heading .cloud-state { flex: 0 1 auto; text-align: end; font-size: var(--text-xs); }
+.drive .status-pill { height: auto; min-height: 28px; margin: 10px 0; padding-block: 4px; white-space: normal; }
+.drive-interval, .drive .next-check { color: var(--text-muted); font-size: var(--text-sm); }
+.drive-paths { display: grid; gap: 5px; margin-top: var(--space-3); }
+.drive-paths code { padding: 4px 8px; background: var(--surface-3); border-radius: var(--radius-sm); font: 12.5px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 950px) {
+  #downloads-panel { grid-template-columns: minmax(0, 1fr); }
+  #provider-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
+  .drive + .drive { margin-top: 0; border: 0; }
+  .provider-sidebar { padding: var(--space-4); }
+  .drive-heading { flex-wrap: wrap; gap: 2px 6px; }
 }
-.panel-status { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
-
-/* Phase pill (#service-status). app.js sets data-phase. */
 .status-pill {
   display: inline-flex;
   align-items: center;
@@ -707,7 +705,7 @@ tr[data-state="complete"], tr[data-state="existing"], tr[data-state="downloaded"
 /* ---------- 8. Forms ---------- */
 .field { display: block; margin-top: 14px; }
 .field > span:first-child { display: block; margin-bottom: 6px; font-size: var(--text-sm); font-weight: 600; }
-.field input, .field select {
+.field input, .field select, .field textarea {
   display: block;
   width: 100%;
   height: 38px;
@@ -719,8 +717,9 @@ tr[data-state="complete"], tr[data-state="existing"], tr[data-state="downloaded"
   border-radius: 8px;
   transition: border-color var(--dur-1) var(--ease-out), box-shadow var(--dur-1) var(--ease-out);
 }
-.field input:hover:not(:disabled), .field select:hover:not(:disabled) { border-color: var(--text-subtle); }
-.field input:focus-visible, .field select:focus-visible { border-color: var(--accent); }
+.field textarea { height: auto; min-height: 76px; padding-block: 8px; resize: vertical; }
+.field textarea:hover, .field input:hover:not(:disabled), .field select:hover:not(:disabled) { border-color: var(--text-subtle); }
+.field textarea:focus-visible, .field input:focus-visible, .field select:focus-visible { border-color: var(--accent); }
 .field input:disabled { color: var(--text-muted); background: var(--surface-3); cursor: not-allowed; }
 .field input:user-invalid { border-color: var(--danger); }
 .field input::placeholder { color: var(--text-subtle); }
@@ -887,7 +886,6 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
   .header-tools .icon-button, .user-avatar { flex-shrink: 0; }
   .user-badge { max-width: 160px; }
   .panel-header { padding: var(--space-4); }
-  .panel-status { min-width: 0; align-items: flex-start; }
   .status-pill { height: auto; min-height: 28px; padding-block: 4px; white-space: normal; }
   .panel-toolbar { padding: 0 var(--space-4) var(--space-3); }
   .banner { margin: 0 var(--space-4) var(--space-3); }
@@ -915,22 +913,21 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
 .cloud-state[data-state="connected"] { color: var(--success); }
 .cloud-state[data-state="rejected"] { color: var(--danger); }
 
-#xunlei-advanced { margin-top: var(--space-3); font-size: var(--text-sm); }
-#xunlei-advanced summary { cursor: pointer; color: var(--text-muted); }
-#xunlei-advanced summary:hover { color: var(--text); }
-
+.login-tabs { display: flex; gap: var(--space-2); margin-top: var(--space-4); }
+.login-tabs button { transition: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--text-muted); box-shadow: none; }
+.login-tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--accent); }
+#manual-login { margin-top: var(--space-3); }
+.login-method > .field:first-child { margin-top: 0; }
 .refresh-result:empty { display: none; }
 .refresh-result.refresh-error { color: var(--danger); }
 .refresh-result[data-message="xunleiVerified"] { color: var(--success); }
 
-.sms-login {
-  margin-top: var(--space-3);
+.login-method {
   padding: var(--space-4);
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
-.sms-title { margin-top: 0; padding-top: 0; border-top: 0; }
 .sms-row {
   display: flex;
   align-items: flex-end;

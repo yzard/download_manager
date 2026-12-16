@@ -79,75 +79,80 @@
       </form>
     </section>
 
-    <section id="downloads-panel" aria-labelledby="downloads-title" class="panel" hidden>
-      <div class="panel-header">
-        <div class="panel-title">
+    <div id="downloads-panel" hidden>
+      <aside class="panel provider-sidebar" aria-labelledby="providers-title">
+        <h2 id="providers-title" data-text="driveStatus">网盘状态</h2>
+        <p id="service-status" class="status-pill" role="status" data-phase="connecting" data-text="connecting">正在连接</p>
+        <div id="provider-list"></div>
+        <template id="provider-status">
+          <section class="drive">
+            <div class="drive-heading"><h3></h3><span class="cloud-state"></span></div>
+            <p class="status-pill" role="status"></p>
+            <p class="drive-interval"></p>
+            <p class="next-check"></p>
+            <div class="drive-paths"></div>
+          </section>
+        </template>
+      </aside>
+      <section class="panel tasks" aria-labelledby="downloads-title">
+        <div class="panel-header">
           <h2 id="downloads-title" data-text="downloads">网盘下载</h2>
-          <p class="monitor-path">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-            <span class="monitor-label" data-text="monitorDirectory">网盘监控目录</span>
-            <span id="monitor-directory"></span>
-          </p>
         </div>
-        <div class="panel-status">
-          <p id="service-status" class="status-pill" role="status" data-phase="connecting" data-text="connecting">正在连接</p>
-          <p id="next-check" class="next-check" hidden></p>
+
+        <div class="panel-toolbar">
+          <ul id="queue-summary" class="queue-summary" data-label="queueSummary" aria-label="队列概览" title="队列概览">
+            <li class="summary-pill is-zero" data-kind="total"><span class="count" id="summary-total">0</span><span data-text="summary_total">任务</span></li>
+            <li class="summary-pill is-zero" data-kind="active"><span class="count" id="summary-active">0</span><span data-text="state_active">下载中</span></li>
+            <li class="summary-pill is-zero" data-kind="queued"><span class="count" id="summary-queued">0</span><span data-text="state_queued">排队中</span></li>
+            <li class="summary-pill is-zero" data-kind="paused"><span class="count" id="summary-paused">0</span><span data-text="state_paused">已暂停</span></li>
+            <li class="summary-pill is-zero" data-kind="failed"><span class="count" id="summary-failed">0</span><span data-text="state_failed">等待重试</span></li>
+            <li class="summary-pill is-zero" data-kind="downloaded" hidden><span class="count" id="summary-downloaded">0</span><span data-text="state_downloaded">已下载</span></li>
+          </ul>
+          <div id="download-filter" class="segmented" role="radiogroup" aria-labelledby="download-filter-label">
+            <span id="download-filter-label" class="visually-hidden" data-text="downloadFilter">显示</span>
+            <label class="segment"><input type="radio" name="download-filter" value="active" checked><span data-text="activeDownloads">进行中</span></label>
+            <label class="segment"><input type="radio" name="download-filter" value="all"><span data-text="allDownloads">全部</span></label>
+          </div>
         </div>
-      </div>
 
-      <div class="panel-toolbar">
-        <ul id="queue-summary" class="queue-summary" data-label="queueSummary" aria-label="队列概览" title="队列概览">
-          <li class="summary-pill is-zero" data-kind="total"><span class="count" id="summary-total">0</span><span data-text="summary_total">任务</span></li>
-          <li class="summary-pill is-zero" data-kind="active"><span class="count" id="summary-active">0</span><span data-text="state_active">下载中</span></li>
-          <li class="summary-pill is-zero" data-kind="queued"><span class="count" id="summary-queued">0</span><span data-text="state_queued">排队中</span></li>
-          <li class="summary-pill is-zero" data-kind="paused"><span class="count" id="summary-paused">0</span><span data-text="state_paused">已暂停</span></li>
-          <li class="summary-pill is-zero" data-kind="failed"><span class="count" id="summary-failed">0</span><span data-text="state_failed">等待重试</span></li>
-          <li class="summary-pill is-zero" data-kind="downloaded" hidden><span class="count" id="summary-downloaded">0</span><span data-text="state_downloaded">已下载</span></li>
-        </ul>
-        <div id="download-filter" class="segmented" role="radiogroup" aria-labelledby="download-filter-label">
-          <span id="download-filter-label" class="visually-hidden" data-text="downloadFilter">显示</span>
-          <label class="segment"><input type="radio" name="download-filter" value="active" checked><span data-text="activeDownloads">进行中</span></label>
-          <label class="segment"><input type="radio" name="download-filter" value="all"><span data-text="allDownloads">全部</span></label>
+        <p id="queue-error" class="banner banner-danger" role="alert" hidden></p>
+
+        <div class="table-scroll">
+          <table>
+            <colgroup>
+              <col data-column="source">
+              <col data-column="file">
+              <col data-column="size">
+              <col data-column="progress">
+              <col data-column="speed">
+              <col data-column="status">
+              <col data-column="taskActions">
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col" data-column="source"><span data-text="source">来源</span></th>
+                <th scope="col" data-column="file"><span data-text="file">文件</span></th>
+                <th scope="col" data-column="size"><span data-text="size">大小</span></th>
+                <th scope="col" data-column="progress"><span data-text="progress">进度</span></th>
+                <th scope="col" data-column="speed"><span data-text="speed">速度</span></th>
+                <th scope="col" data-column="status"><span data-text="status">状态</span></th>
+                <th scope="col"><span data-text="taskActions">操作</span></th>
+              </tr>
+            </thead>
+            <tbody id="downloads"></tbody>
+          </table>
         </div>
-      </div>
-
-      <p id="queue-error" class="banner banner-danger" role="alert" hidden></p>
-
-      <div class="table-scroll">
-        <table>
-          <colgroup>
-            <col data-column="source">
-            <col data-column="file">
-            <col data-column="size">
-            <col data-column="progress">
-            <col data-column="speed">
-            <col data-column="status">
-            <col data-column="taskActions">
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col" data-column="source"><span data-text="source">来源</span></th>
-              <th scope="col" data-column="file"><span data-text="file">文件</span></th>
-              <th scope="col" data-column="size"><span data-text="size">大小</span></th>
-              <th scope="col" data-column="progress"><span data-text="progress">进度</span></th>
-              <th scope="col" data-column="speed"><span data-text="speed">速度</span></th>
-              <th scope="col" data-column="status"><span data-text="status">状态</span></th>
-              <th scope="col"><span data-text="taskActions">操作</span></th>
-            </tr>
-          </thead>
-          <tbody id="downloads"></tbody>
-        </table>
-      </div>
-      <div id="empty-state" class="empty-state">
-        <svg class="empty-illustration" viewBox="0 0 120 88" width="120" height="88" aria-hidden="true" focusable="false">
-          <rect class="fill" x="16" y="52" width="88" height="28" rx="8"/>
-          <path class="line" d="M16 60h24l5 8h30l5-8h24"/>
-          <path class="line" d="M43 38h-3a10 10 0 0 1-1.2-19.93A14 14 0 0 1 66 14.5 11 11 0 0 1 79 38h-2"/>
-          <path class="accent" d="M60 26v24m-7-7 7 7 7-7"/>
-        </svg>
-        <p id="empty" data-text="connectingDownloads">正在连接下载服务</p>
-      </div>
-    </section>
+        <div id="empty-state" class="empty-state">
+          <svg class="empty-illustration" viewBox="0 0 120 88" width="120" height="88" aria-hidden="true" focusable="false">
+            <rect class="fill" x="16" y="52" width="88" height="28" rx="8"/>
+            <path class="line" d="M16 60h24l5 8h30l5-8h24"/>
+            <path class="line" d="M43 38h-3a10 10 0 0 1-1.2-19.93A14 14 0 0 1 66 14.5 11 11 0 0 1 79 38h-2"/>
+            <path class="accent" d="M60 26v24m-7-7 7 7 7-7"/>
+          </svg>
+          <p id="empty" data-text="connectingDownloads">正在连接下载服务</p>
+        </div>
+      </section>
+    </div>
   </main>
 
   <dialog id="settings" aria-labelledby="settings-title">
@@ -207,8 +212,12 @@
         <fieldset class="settings-section">
           <legend><span data-text="xunlei">迅雷云盘</span></legend>
           <p class="help" id="xunlei-membership" role="status"></p>
-          <div id="xunlei-sms-login" class="sms-login">
-            <h3 class="subsection-title sms-title" data-text="xunleiSmsTitle">手机短信登录</h3>
+          <p class="help" id="xunlei-renew-status" role="status"></p>
+          <div class="login-tabs" role="tablist" data-label="loginMethod" aria-label="登录方式">
+            <button type="button" role="tab" id="sms-tab" aria-selected="true" aria-controls="xunlei-sms-login" data-text="xunleiSmsTitle">手机短信登录</button>
+            <button type="button" role="tab" id="manual-tab" aria-selected="false" aria-controls="xunlei-advanced" tabindex="-1" data-text="xunleiAdvanced">令牌登录</button>
+          </div>
+          <div id="xunlei-sms-login" role="tabpanel" aria-labelledby="sms-tab" class="login-method">
             <p class="help" data-text="xunleiSmsHelp">输入手机号获取迅雷官方短信验证码，再填写验证码完成登录。登录由容器内无头浏览器执行，凭据仅保存在本机。</p>
             <div class="sms-row">
               <label class="field sms-field">
@@ -226,10 +235,7 @@
             </div>
             <p id="xunlei-sms-status" class="sms-status help" role="status"></p>
           </div>
-          <p class="refresh-result help" role="status"></p>
-          <p class="help" id="xunlei-renew-status" role="status"></p>
-          <details id="xunlei-advanced">
-            <summary data-text="xunleiAdvanced">高级登录设置</summary>
+          <div id="xunlei-advanced" role="tabpanel" aria-labelledby="manual-tab" class="login-method" hidden>
             <label class="field">Refresh Token <input class="mono" name="refresh_token" type="password" maxlength="4096" aria-describedby="xunlei-description"></label>
             <p class="help" id="xunlei-description"></p>
             <p class="help" data-text="xunleiHelp">首次手动配置只需提供与刷新令牌匹配的 X-Client-Id。NAS 自动生成并保存自己的设备标识。</p>
@@ -237,7 +243,9 @@
             <label class="field">Authorization <input class="mono" name="access_token" type="password" maxlength="4096"></label>
             <p class="help" data-text="xunleiBearerHelp">仅临时登录时填 Access Token。更换登录信息时请同时更新 Refresh Token。</p>
             <label class="switch-option" id="xunlei-clear" hidden><input name="clear_refresh" type="checkbox"> <span data-text="xunleiClear">保存时清除刷新令牌</span></label>
-          </details>
+            <button id="manual-login" type="submit" data-text="verifyLogin">验证并登录</button>
+            <p class="refresh-result help" role="status"></p>
+          </div>
           <label class="field"><span data-text="xunleiWorkers">会员下载线程数（1–16，默认 8，下次传输生效）</span>
             <input name="workers" type="number" min="1" max="16" step="1" required value="8">
           </label>
@@ -260,7 +268,7 @@
       </template>
       <template id="provider-options">
           <div class="field-grid interval">
-            <label class="field"><span data-text="monitorDirectory">网盘监控目录</span> <input class="mono" name="monitor_directory" required spellcheck="false" placeholder="/NAS下载" maxlength="4096"></label>
+            <label class="field"><span data-text="monitorDirectory">网盘监控目录</span> <textarea class="mono" name="monitor_directory" rows="3" required spellcheck="false" placeholder="/download&#10;/NAS下载" aria-describedby="provider-path-help"></textarea><small class="help" id="provider-path-help" data-text="monitorHelp">每行一个绝对路径，自动包含子目录。</small></label>
             <label class="field"><span data-text="checkInterval">检查间隔（秒）</span> <input name="check_interval_seconds" type="number" min="1" max="4294967295" step="1" required></label>
           </div>
           <h3 class="subsection-title" data-text="cloudRecycling">云端回收站</h3>

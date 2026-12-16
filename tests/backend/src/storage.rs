@@ -152,3 +152,45 @@ fn nas_device_replaces_imported_id_once_and_survives_logout() {
             .device_id
     );
 }
+
+#[test]
+fn monitor_lists_round_trip_and_reject_overlaps_and_local_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("settings.sqlite3");
+    let mut baidu = crate::settings::BaiduSettings {
+        bduss: "a".into(),
+        stoken: "b".into(),
+        ..Default::default()
+    };
+    let mut xl = crate::settings::XunleiSettings {
+        access_token: "a".into(),
+        client_id: "b".into(),
+        device_id: "c".into(),
+        check_interval_seconds: 300,
+        ..Default::default()
+    };
+    for invalid in [
+        "",
+        "/a\n/a",
+        "/a/b\n/a",
+        "/\n/b",
+        "/one/a\n/two/a",
+        "/one\nrelative",
+        "/a\n/b/../c",
+    ] {
+        baidu.monitor_directory = invalid.into();
+        xl.monitor_directory = invalid.into();
+        assert!(baidu.validate().is_err());
+        assert!(xl.validate().is_err());
+    }
+    let roots = crate::settings::normalize_monitors(" /下载 1\r\n\n /two/three ");
+    assert_eq!(roots, "/下载 1\n/two/three");
+    baidu.monitor_directory = roots.clone();
+    xl.monitor_directory = roots.clone();
+    baidu.validate().unwrap();
+    xl.validate().unwrap();
+    save_baidu(&db, &baidu).unwrap();
+    save_xunlei(&db, &xl).unwrap();
+    assert_eq!(load_baidu(&db).unwrap().monitor_directory, roots);
+    assert_eq!(load_xunlei(&db).unwrap().monitor_directory, roots);
+}

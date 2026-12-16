@@ -134,10 +134,15 @@ pub(super) fn displayed_size(bytes: u64) -> u64 {
 }
 
 pub(super) async fn discover(monitor: &str) -> io::Result<Vec<RemoteFile>> {
-    let root = Path::new(monitor)
-        .components()
-        .collect::<std::path::PathBuf>();
-    let mut pending = vec![root.to_string_lossy().into_owned()];
+    let mut pending: Vec<_> = crate::settings::monitor_roots(monitor)
+        .map(|root| {
+            Path::new(root)
+                .components()
+                .collect::<std::path::PathBuf>()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
     let mut visited = HashSet::new();
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {

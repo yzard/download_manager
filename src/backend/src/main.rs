@@ -960,6 +960,7 @@ async fn save_xunlei_settings(
     Json(input): Json<XunleiInput>,
 ) -> Result<Json<XunleiView>, AppError> {
     let login = !input.refresh_token.trim().is_empty();
+    let temporary = !input.access_token.trim().is_empty();
     if login && (input.clear_refresh || !input.access_token.trim().is_empty()) {
         return Err(AppError(StatusCode::BAD_REQUEST, "xunleiRefreshOnly"));
     }
@@ -971,10 +972,10 @@ async fn save_xunlei_settings(
     settings
         .validate()
         .map_err(|e| AppError(StatusCode::BAD_REQUEST, e))?;
-    let membership = if login {
+    let membership = if login || temporary {
         state
             .xunlei
-            .login_refresh(&previous, &mut settings)
+            .login_manual(&previous, &mut settings, temporary)
             .await
             .map_err(|key| AppError(StatusCode::BAD_GATEWAY, key))?
     } else {
@@ -1013,7 +1014,7 @@ async fn save_baidu_settings(
     if !input.stoken.trim().is_empty() {
         settings.stoken = input.stoken.trim().to_owned();
     }
-    settings.monitor_directory = input.monitor_directory.trim().to_owned();
+    settings.monitor_directory = settings::normalize_monitors(&input.monitor_directory);
     if let Some(interval) = input.check_interval_seconds {
         settings.check_interval_seconds = interval;
     }

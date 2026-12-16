@@ -5,7 +5,11 @@ use crate::{
 };
 use reqwest::{Client, RequestBuilder, Response, header::HeaderMap};
 use serde_json::Value;
-use std::{collections::HashSet, io, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    time::Duration,
+};
 
 pub(super) const FILES: &str = "https://api-pan.xunlei.com/drive/v1/files";
 
@@ -339,32 +343,41 @@ impl Session {
         }
     }
 
-    async fn folder(&self, path: &str) -> io::Result<Option<String>> {
+    async fn folder(
+        &self,
+        path: &str,
+        cache: &mut HashMap<String, Vec<Entry>>,
+    ) -> io::Result<Option<String>> {
         let mut parent = String::new();
         for part in path.split('/').filter(|s| !s.is_empty()) {
-            let Some(e) = self
-                .children(&parent)
-                .await?
-                .into_iter()
-                .find(|e| e.name == part)
-            else {
+            if !cache.contains_key(&parent) {
+                cache.insert(parent.clone(), self.children(&parent).await?);
+            }
+            let Some(e) = cache[&parent].iter().find(|e| e.name == part) else {
                 return Ok(None);
             };
             if e.size.is_some() {
                 return Err(changed());
             }
-            parent = e.id;
+            parent = e.id.clone();
         }
         Ok(Some(parent))
     }
 
     pub(super) async fn scan(&self) -> io::Result<Vec<RemoteFile>> {
-        let root = &self.config.monitor_directory;
-        let Some(id) = self.folder(root).await? else {
-            return Ok(vec![]);
-        };
-        let mut seen = HashSet::from([id.clone()]);
-        let mut stack = vec![(id, root.trim_end_matches('/').to_owned())];
+        let mut seen = HashSet::new();
+        let mut stack = Vec::new();
+        // Reuse shared ancestors for this scan only. Metadata lookups stay fresh.
+        let mut cache = HashMap::new();
+        for root in crate::settings::monitor_roots(&self.config.monitor_directory) {
+            if let Some(id) = self.folder(root, &mut cache).await? {
+                if !seen.insert(id.clone()) {
+                    return Err(invalid());
+                }
+                stack.push((id, root.trim_end_matches('/').to_owned()));
+            }
+        }
+        drop(cache);
         let mut files = Vec::new();
         while let Some((parent, prefix)) = stack.pop() {
             for entry in self.children(&parent).await? {
@@ -389,7 +402,7 @@ impl Session {
     pub(super) async fn lookup(&self, file: &Download) -> io::Result<Option<Metadata>> {
         self.destination(&file.path)?;
         let (parent, name) = file.path.rsplit_once('/').ok_or_else(invalid)?;
-        let Some(parent_id) = self.folder(parent).await? else {
+        let Some(parent_id) = self.folder(parent, &mut HashMap::new()).await? else {
             return Ok(None);
         };
         let children = self.children(&parent_id).await?;

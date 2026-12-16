@@ -886,7 +886,7 @@ async fn refresh_login_verifies_before_replacing_credentials() {
     candidate.account_id = None;
     candidate.access_token.clear();
     provider
-        .login_with_client(&old, &mut candidate, mock.session.api.clone())
+        .login_with_client(&old, &mut candidate, mock.session.api.clone(), false)
         .await
         .unwrap();
     assert_eq!(candidate.access_token, "new");
@@ -943,7 +943,7 @@ async fn refresh_login_preserves_previous_session_and_reports_safe_errors() {
         let provider = login_provider(&mock, old.clone());
         let mut candidate = credentials();
         assert!(
-            matches!(provider.login_with_client(&old,&mut candidate,mock.session.api.clone()).await,Err(reason) if reason==key)
+            matches!(provider.login_with_client(&old,&mut candidate,mock.session.api.clone(), false).await,Err(reason) if reason==key)
         );
         assert!(candidate == credentials());
         assert!(provider.latest(0).unwrap() == old);
@@ -1732,4 +1732,65 @@ async fn captcha_falls_back_to_browser_refresher_when_direct_init_lacks_client_i
     }
 
     server.abort();
+}
+
+#[tokio::test]
+async fn multi_root_scan_reuses_ancestors_and_fails_as_one_unit() {
+    let folder = |name: &str| {
+        let mut item = entry();
+        item["kind"] = json!("drive#folder");
+        item["name"] = json!(name);
+        item["id"] = json!(name);
+        item
+    };
+    let listing = page(vec![folder("one"), folder("two")]);
+    let child = |name: &str| {
+        let mut item = entry();
+        item["parent_id"] = json!(name);
+        item["id"] = json!(format!("file-{name}"));
+        page(vec![item])
+    };
+    let mut mock = Mock::new(vec![listing.clone(), child("two"), child("one")]).await;
+    mock.session.config.monitor_directory = "/one\n/missing\n/two".into();
+    let files = mock.session.list().await.unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(mock.requests.lock().unwrap().len(), 3);
+    for name in ["one", "two"] {
+        let path = format!("/{name}/a.bin");
+        assert!(files.iter().any(|f| f.path == path));
+        assert_eq!(
+            mock.session.destination(&path).unwrap(),
+            mock.session.root.join(&path[1..])
+        );
+    }
+    assert!(!mock.session.contains("/two2/a.bin"));
+    let mut stale = mock.settings().borrow().clone();
+    stale.xunlei.monitor_directory = "/one".into();
+    assert!(!mock.session.current(&stale));
+
+    let mut failed = Mock::new(vec![listing, child("two"), json!({"files":[]})]).await;
+    failed.session.config.monitor_directory = "/one\n/two".into();
+    assert!(failed.session.list().await.is_err());
+}
+
+#[tokio::test]
+async fn temporary_login_checks_identity_before_replacing_previous_session() {
+    for (response, accepted) in [
+        (json!({"id":"account"}), true),
+        (json!({"id":"other"}), false),
+        (json!({"test_http_status":401}), false),
+    ] {
+        let mock = Mock::new(vec![response]).await;
+        let old = credentials();
+        let provider = login_provider(&mock, old.clone());
+        let mut candidate = old.clone();
+        candidate.access_token = "new".into();
+        let result = provider
+            .login_with_client(&old, &mut candidate, mock.session.api.clone(), true)
+            .await;
+        assert_eq!(result.is_ok(), accepted);
+        assert_eq!(mock.requests.lock().unwrap().as_slice(), ["GET /user/me"]);
+        assert!(provider.latest(old.auth_version).unwrap() == old);
+        assert_eq!(candidate.refresh_token.is_empty(), accepted);
+    }
 }

@@ -70,7 +70,9 @@ fn table_value<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 
 pub(super) fn expected_path(destination: &str, monitor: &str, remote: &str) -> Option<PathBuf> {
     literal_path(remote)?;
-    let monitor = Path::new(monitor);
+    let monitor = crate::settings::monitor_roots(monitor)
+        .map(Path::new)
+        .find(|root| Path::new(remote).starts_with(root))?;
     let relative = Path::new(remote).strip_prefix(monitor).ok()?;
     if relative.as_os_str().is_empty() {
         return None;

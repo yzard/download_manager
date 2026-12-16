@@ -88,7 +88,13 @@ impl Session {
     }
 
     fn destination(&self, path: &str) -> io::Result<PathBuf> {
-        let scope = self.config.monitor_directory.trim_end_matches('/');
+        let scope = crate::settings::monitor_roots(&self.config.monitor_directory)
+            .map(|root| root.trim_end_matches('/'))
+            .find(|root| {
+                path.strip_prefix(root)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+            })
+            .ok_or_else(changed)?;
         let relative = path
             .strip_prefix(scope)
             .and_then(|p| p.strip_prefix('/'))

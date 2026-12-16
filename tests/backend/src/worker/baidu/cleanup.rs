@@ -65,3 +65,20 @@ fn distinguishes_missing_metadata_from_transient_or_malformed_output() {
         io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn matches_only_descendants_of_either_monitor() {
+    let roots = "/first/one\n/second/two";
+    for (remote, local) in [
+        ("/first/one/sub/a", "one/sub/a"),
+        ("/second/two/a", "two/a"),
+    ] {
+        assert_eq!(
+            expected_path("/downloads", roots, remote),
+            Some(Path::new("/downloads").join(local))
+        );
+    }
+    for bad in ["/first/one", "/second/twos/a", "/second/two/../a", "/other"] {
+        assert_eq!(expected_path("/downloads", roots, bad), None);
+    }
+}

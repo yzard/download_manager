@@ -335,13 +335,15 @@ impl Xunlei {
 
     // Validate user-supplied credentials without installing them in the queue.
     // Only the authenticated settings handler may commit the verified candidate.
-    pub async fn login_refresh(
+    pub async fn login_manual(
         &self,
         previous: &XunleiSettings,
         config: &mut XunleiSettings,
+        temporary: bool,
     ) -> Result<Membership, &'static str> {
         let client = api::client(config).map_err(|_| "invalidXunleiTokens")?;
-        self.login_with_client(previous, config, client).await
+        self.login_with_client(previous, config, client, temporary)
+            .await
     }
 
     pub(super) async fn login_with_client(
@@ -349,6 +351,7 @@ impl Xunlei {
         previous: &XunleiSettings,
         config: &mut XunleiSettings,
         client: Client,
+        temporary: bool,
     ) -> Result<Membership, &'static str> {
         let _guard = self.renewal.lock().await;
         if self.settings.borrow().xunlei != *previous {
@@ -358,10 +361,14 @@ impl Xunlei {
         candidate.account_id = previous.account_id.clone();
         candidate.auth_version = previous.auth_version.wrapping_add(1);
         candidate.captcha_token.clear();
-        let membership = self
-            .verify_grant(&mut candidate, client)
-            .await
-            .map_err(|err| err.message())?;
+        let membership = if temporary {
+            candidate.refresh_token.clear();
+            candidate.expires_at = None;
+            self.verify_account(&mut candidate, &client).await
+        } else {
+            self.verify_grant(&mut candidate, client).await
+        }
+        .map_err(|err| err.message())?;
         *config = candidate;
         Ok(membership)
     }
@@ -519,6 +526,14 @@ impl Xunlei {
                 .ok_or_else(invalid)?,
         );
         config.validate_credentials().map_err(|_| invalid())?;
+        self.verify_account(config, &client).await
+    }
+
+    async fn verify_account(
+        &self,
+        config: &mut XunleiSettings,
+        client: &Client,
+    ) -> Result<Membership, GrantError> {
         let request = api::captcha(client.get(format!("{}/user/me", self.user_api)), config)?
             .bearer_auth(&config.access_token);
         let me = api::read(request)
