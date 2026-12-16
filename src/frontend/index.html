@@ -162,13 +162,16 @@
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </header>
+    <div class="settings-tabs" role="tablist" aria-labelledby="settings-title">
+      <button type="button" role="tab" id="general-settings-tab" aria-controls="general-settings-form" aria-selected="true" data-text="general">常规</button>
+      <button type="button" role="tab" id="baidu-settings-tab" aria-controls="settings-form" aria-selected="false" tabindex="-1" data-text="baidu">百度网盘</button>
+      <button type="button" role="tab" id="xunlei-settings-tab" aria-controls="xunlei-form" aria-selected="false" tabindex="-1" data-text="xunlei">迅雷云盘</button>
+      <button type="button" role="tab" id="account-settings-tab" aria-controls="account-settings" aria-selected="false" tabindex="-1" data-text="account">账号</button>
+    </div>
     <div class="dialog-body">
-      <form id="general-settings-form">
+      <form id="general-settings-form" role="tabpanel" aria-labelledby="general-settings-tab">
         <fieldset class="settings-section">
-          <legend>
-            <span class="section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" focusable="false"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></span>
-            <span data-text="general">常规</span>
-          </legend>
+          <legend class="visually-hidden" data-text="general">常规</legend>
           <label class="field"><span data-text="downloadDirectory">下载保存位置</span> <input class="mono" name="download_directory" required spellcheck="false" placeholder="/downloads" maxlength="4096"></label>
           <div class="field-grid">
             <label class="field"><span data-text="language">界面语言</span>
@@ -188,12 +191,9 @@
         </fieldset>
       </form>
 
-      <form id="settings-form" autocomplete="off">
+      <form id="settings-form" role="tabpanel" aria-labelledby="baidu-settings-tab" hidden autocomplete="off">
         <fieldset class="settings-section">
-          <legend>
-            <span class="section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M7 18h-.5a4.5 4.5 0 0 1-.4-8.98 6.5 6.5 0 0 1 12.6-1.27A4.75 4.75 0 0 1 18 18H7z"/></svg></span>
-            <span data-text="baidu">百度网盘</span>
-          </legend>
+          <legend class="visually-hidden" data-text="baidu">百度网盘</legend>
           <p class="help" id="settings-description"></p>
           <div class="field-grid">
             <label class="field">BDUSS <input class="mono" name="bduss" type="password" spellcheck="false" maxlength="4096"></label>
@@ -208,9 +208,9 @@
         </fieldset>
       </form>
 
-      <form id="xunlei-form" autocomplete="off">
+      <form id="xunlei-form" role="tabpanel" aria-labelledby="xunlei-settings-tab" hidden autocomplete="off">
         <fieldset class="settings-section">
-          <legend><span data-text="xunlei">迅雷云盘</span></legend>
+          <legend class="visually-hidden" data-text="xunlei">迅雷云盘</legend>
           <p class="help" id="xunlei-membership" role="status"></p>
           <p class="help" id="xunlei-renew-status" role="status"></p>
           <div class="login-tabs" role="tablist" data-label="loginMethod" aria-label="登录方式">
@@ -279,10 +279,10 @@
           <p class="switch-help warning" id="provider-remove-help" data-text="deleteOnRemoveHelp">点击任务旁的叉号时，原文件会移到网盘回收站，即使下载尚未完成。</p>
       </template>
 
-      <section class="account-settings" aria-labelledby="account-settings-title">
+      <section class="account-settings" id="account-settings" role="tabpanel" aria-labelledby="account-settings-tab" hidden>
         <div class="section-title">
           <span class="section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></span>
-          <h3 id="account-settings-title" data-text="account">账号</h3>
+          <div><small class="muted" data-text="signedInAs">当前用户</small><strong id="settings-username"></strong></div>
         </div>
         <button id="open-password" type="button" data-text="changePassword">修改登录密码</button>
       </section>

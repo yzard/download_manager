@@ -27,6 +27,9 @@ const empty = document.querySelector("#empty");
 const emptyState = document.querySelector("#empty-state");
 const status = document.querySelector("#service-status");
 const providerList = document.querySelector("#provider-list");
+const settingsTabs = [...dialog.querySelectorAll(".settings-tabs [role=tab]")];
+const settingsBody = dialog.querySelector(".dialog-body");
+const settingsScroll = new Map();
 const loginTabs = [...providers.xunlei.querySelectorAll('[role="tab"]')];
 const manualPanel = document.querySelector("#xunlei-advanced");
 const downloadFilter = document.querySelector("#download-filter");
@@ -200,6 +203,7 @@ function showSession(next, message) {
   if (!signedIn) {
     passwordDialog.close();
     dialog.close();
+    document.querySelector("#settings-username").textContent = "";
     current = undefined;
     downloadStatus = undefined;
     downloadFilter.querySelector('input[value="active"]').checked = true;
@@ -364,26 +368,47 @@ function resetSmsLogin(cancelServer = false) {
   }
 }
 
-function selectLoginTab(selected) {
-  for (const tab of loginTabs) {
+function selectTab(tabs, selected) {
+  for (const tab of tabs) {
     const active = selected === tab;
     tab.setAttribute("aria-selected", String(active));
     tab.tabIndex = active ? 0 : -1;
     document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
   }
+}
+
+function bindTabs(tabs, select) {
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => select(tab));
+    tab.addEventListener("keydown", (event) => {
+      const count = tabs.length;
+      const target = {
+        ArrowLeft: (index + count - 1) % count,
+        ArrowRight: (index + 1) % count,
+        Home: 0,
+        End: count - 1,
+      }[event.key];
+      if (target === undefined) return;
+      event.preventDefault();
+      tabs[target].click();
+      tabs[target].focus();
+    });
+  });
+}
+
+function selectLoginTab(selected) {
+  selectTab(loginTabs, selected);
   for (const field of manualPanel.querySelectorAll("input, button")) field.disabled = manualPanel.hidden;
 }
 
-loginTabs.forEach((tab, index) => {
-  tab.addEventListener("click", () => selectLoginTab(tab));
-  tab.addEventListener("keydown", (event) => {
-    const target = {ArrowLeft: 1 - index, ArrowRight: 1 - index, Home: 0, End: 1}[event.key];
-    if (target === undefined) return;
-    event.preventDefault();
-    loginTabs[target].click();
-    loginTabs[target].focus();
-  });
+bindTabs(settingsTabs, (selected) => {
+  const previous = settingsTabs.find((tab) => tab.getAttribute("aria-selected") === "true");
+  if (previous === selected) return;
+  settingsScroll.set(previous, settingsBody.scrollTop);
+  selectTab(settingsTabs, selected);
+  settingsBody.scrollTop = settingsScroll.get(selected) ?? 0;
 });
+bindTabs(loginTabs, selectLoginTab);
 selectLoginTab(loginTabs[0]);
 
 function resetSettingsForms(cancelServer = false) {
@@ -475,6 +500,9 @@ function renderCloudLogin() {
 function openSettings() {
   if (dialog.open || !general || !current) return;
   resetSettingsForms();
+  settingsScroll.clear();
+  selectTab(settingsTabs, settingsTabs[0]);
+  document.querySelector("#settings-username").textContent = session.username;
   generalForm.elements.download_directory.value = general.download_directory;
   generalForm.elements.language.value = general.language;
   updateBaseUrlField();
@@ -489,6 +517,8 @@ function openSettings() {
   }
   renderCloudLogin();
   dialog.showModal();
+  settingsBody.scrollTop = 0;
+  settingsTabs[0].focus({preventScroll: true});
 }
 
 settingsButton.addEventListener("click", openSettings);

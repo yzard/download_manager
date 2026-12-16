@@ -1,0 +1,15 @@
+services:
+  download_manager:
+    image: ghcr.io/yzard/download_manager:latest
+    restart: unless-stopped
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      TZ: Asia/Shanghai
+      WEB_ALLOWED_HOSTS: "${DM_HOST:-127.0.0.1}:8085"
+    ports:
+      - "${DM_HOST:-127.0.0.1}:8085:8080"
+    volumes:
+      - ./config:/config
+      - ./data:/data
+      - ./downloads:/downloads

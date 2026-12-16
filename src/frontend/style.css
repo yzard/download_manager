@@ -827,26 +827,48 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
 .dialog-footer { display: flex; justify-content: flex-end; gap: var(--space-2); padding: var(--space-4) var(--space-6); background: var(--surface-2); border-top: 1px solid var(--border); }
 
 /* Settings sections */
-.settings-section {
+#settings {
+  --settings-top: clamp(16px, 7dvh, 64px);
+  margin: var(--settings-top) auto auto;
+  max-height: calc(100dvh - var(--settings-top) - 16px);
+}
+#settings .dialog-header { flex: none; border-bottom: none; }
+.settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  flex: none;
+  gap: 3px;
+  margin-inline: var(--space-6);
+  padding: 4px;
+  background: var(--surface-3);
+  border-radius: 10px;
+}
+.settings-tabs button {
   min-width: 0;
-  margin: 0;
-  padding: var(--space-5);
+  height: auto;
+  min-height: 36px;
+  padding: 5px 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  white-space: normal;
+}
+.settings-tabs button[aria-selected="false"]:hover:not(:disabled) { color: var(--text); background: var(--surface-2); }
+.settings-tabs button[aria-selected="true"],
+.settings-tabs button[aria-selected="true"]:hover {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-.settings-section legend {
-  float: left;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  margin: 0 0 var(--space-1);
-  padding: 0;
-  font-size: 15px;
+  color: var(--accent);
   font-weight: 650;
+  box-shadow: var(--shadow-1);
 }
-.settings-section legend + * { clear: both; }
+.settings-tabs button:focus-visible, .login-tabs button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+#settings .dialog-body { display: block; overscroll-behavior: contain; }
+.settings-section { min-width: 0; margin: 0; padding: 0; border: 0; }
+.settings-section legend + * { margin-top: 0; }
 .section-icon {
   display: grid;
   place-items: center;
@@ -875,8 +897,7 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
-.account-settings .section-title { display: flex; align-items: center; gap: 10px; }
-.account-settings h3 { font-size: 15px; font-weight: 650; }
+.account-settings .section-title { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
 /* ---------- 11. Responsive ---------- */
 @media (max-width: 720px) {
   main { padding: 0 var(--space-3) var(--space-8); }
@@ -895,7 +916,8 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); anim
   .login-panel { margin-top: var(--space-4); padding: var(--space-6) var(--space-5); }
   .dialog-header { padding-left: var(--space-4); }
   .dialog-body { padding: var(--space-4); }
-  .settings-section { padding: var(--space-4); }
+  .settings-tabs { margin-inline: var(--space-4); }
+  .settings-tabs button { font-size: var(--text-xs); }
   .account-settings { flex-wrap: wrap; }
 }
 
