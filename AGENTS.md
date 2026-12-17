@@ -1,10 +1,10 @@
 # Download Manager
 
-Trace the affected task through its provider, queue and API response. Reproduce failures with a disposable queue and a simulated provider. Check both the resulting task state and any provider calls. Keep real cloud files and account sessions out of test fixtures. For [browser login](src/browser/README.md), distinguish a simulated response from a verified session.
+Trace the affected task through its provider, queue and API response. Reproduce failures with a disposable queue and a simulated provider. Check both the resulting task state and any provider calls. Keep real cloud files and account sessions out of test fixtures. For [browser login](src/backend/plugins/xunlei/browser/README.md), distinguish a simulated response from a verified session.
 
 ## Download provider contract
 
-The shared scheduler, task state, and provider traits are in `src/backend/src/worker.rs` and `src/backend/src/worker/queue.rs`. BaiduPCS-Go belongs in `src/backend/src/worker/baidu/`. Add a new provider in its own module under `worker/`. Register it in `src/backend/src/main.rs`.
+The shared scheduler, task state, and provider traits are in `src/backend/worker.rs` and `src/backend/worker/queue.rs`. BaiduPCS-Go belongs in `src/backend/plugins/baidu/`. Add a new provider in its own module under `src/backend/plugins/`. Register it in `src/backend/main.rs`.
 
 ## Implement the adapter
 
@@ -51,7 +51,7 @@ Use the authenticated `POST /api/v1/downloads/status` and `POST /api/v1/download
 
 Keep provider configuration endpoints separate. Keep the shared table, column resizing, action buttons, and translations reusable. Place the action column directly after status. Show a size and 0% progress for queued rows with no bytes saved. Read local checkpoints through the adapter when available. Label local file sizes that lack verification. Show pause or resume where applicable and use a cross for removal. Show cloud recycling errors without hiding the paused task.
 
-Put tests in the mirrored `tests/backend/src/` tree. Cover listing formats, nested paths, sizes before transfer, account isolation, and stale identities. Test queued and active pause, resume, restart persistence, both removal policies, cloud disappearance during a transfer, and a failed scan that preserves the queue. Test incomplete local files, checksum mismatches, and ambiguous recycle results.
+Use a single repository-level `src/`. Keep Rust entry points beside their Cargo manifests. Mirror `src/backend/` under `tests/backend/`, including `plugins/`. Cover listing formats, nested paths, sizes before transfer, account isolation, and stale identities. Test queued and active pause, resume, restart persistence, both removal policies, cloud disappearance during a transfer, and a failed scan that preserves the queue. Test incomplete local files, checksum mismatches, and ambiguous recycle results.
 
 ## NAS deployment
 

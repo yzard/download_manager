@@ -4,9 +4,13 @@
 !src/backend/Cargo.toml
 !src/backend/schema.sql
 !src/backend/migrations/**
-!src/backend/src/**
-!src/browser/Cargo.lock
-!src/browser/Cargo.toml
-!src/browser/src/**
+!src/backend/*.rs
+!src/backend/storage/*.rs
+!src/backend/worker/*.rs
+!src/backend/plugins/mod.rs
+!src/backend/plugins/*/*.rs
+!src/backend/plugins/xunlei/browser/Cargo.lock
+!src/backend/plugins/xunlei/browser/Cargo.toml
+!src/backend/plugins/xunlei/browser/*.rs
 !src/frontend/**
 !LICENSE

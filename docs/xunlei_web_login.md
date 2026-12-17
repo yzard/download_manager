@@ -9,7 +9,7 @@
    - 保留原有运行时契约：`PUID`/`PGID`（NAS 上为 `1002:1003`）、`UMASK`、`TZ`、`/data`、`/config`、`/downloads`、BaiduPCS-Go v4.0.2 与 `serve`/`setup-code`/`import-baidu`/`xunlei-web-login` 入口。
    - 使用 `HOME=/config`、`XDG_CONFIG_HOME=/config/.chromium-config`、`XDG_CACHE_HOME=/tmp/chromium-cache`、`CHROMIUM_NO_SANDBOX=1` 让非 root 用户可直接启动无头 Chromium；`entrypoint.sh` 在 `su-exec` 降权后恢复 `HOME`（默认 `/config`），避免无 `/etc/passwd` 记录的数字 UID 被重置为 `HOME=/`；`tini` 负责回收 Chromium 子进程并转发退出信号。
 
-2. **无头 Chromium 手机短信官方登录与 CDP 会话捕获（`src/browser/src/sms_login.rs`、`src/browser/src/lib.rs`）**
+2. **无头 Chromium 手机短信官方登录与 CDP 会话捕获（`src/backend/plugins/xunlei/browser/sms_login.rs`、`src/backend/plugins/xunlei/browser/lib.rs`）**
    - 专用浏览器目录位于 `$HOME/.download-manager-xunlei`（容器内即 `/config/.download-manager-xunlei`，服务端与 `xunlei-web-login` CLI 共用同一路径解析，且在 `HOME` 为 `/` 或缺失时回退到 `/config`），权限 `0700`，使用 `O_NOFOLLOW`、UID 校验和排他文件锁；仅在文件锁被其他会话持有时返回 `xunleiSmsProfileBusy`（HTTP 409），目录创建、权限、属主或打开异常会返回脱敏的 `xunleiSmsProfileUnavailable`（HTTP 503）。
    - `SmsLoginSession::start` 启动无头 Chromium，清除旧的迅雷站点会话，打开 `https://pan.xunlei.com/`，定位官方登录页及其 `https://i.xunlei.com/` OAuth iframe，填入用户提交的手机号、勾选协议并触发官方「获取验证码」。
    - `SmsLoginSession::submit_code` 在同一活跃无头浏览器会话中填入用户收到的短信验证码并点击官方「登录」；登录进入云盘界面后，仅针对官方迅雷 HTTPS 域名通过 CDP `Network` 事件和 `localStorage` 捕获 `access_token`、`refresh_token`、`client_id`、`device_id` 与云盘 API 请求上的 `x-captcha-token`（忽略 `i.xunlei.com` 登录 iframe 的临时验证码令牌），随即关闭无头浏览器并释放锁。
@@ -36,6 +36,6 @@
 
 ```sh
 cargo test --locked --manifest-path src/backend/Cargo.toml
-cargo test --locked --manifest-path src/browser/Cargo.toml -- --include-ignored --test-threads=1
+cargo test --locked --manifest-path src/backend/plugins/xunlei/browser/Cargo.toml -- --include-ignored --test-threads=1
 node --check src/frontend/app.js && node --check src/frontend/locale.js
 ```

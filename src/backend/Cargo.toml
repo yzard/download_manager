@@ -4,9 +4,13 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
+[[bin]]
+name = "download_manager"
+path = "main.rs"
+
 [dependencies]
 argon2 = "0.5"
-download-manager-browser = { path = "../browser" }
+download-manager-browser = { path = "plugins/xunlei/browser" }
 getrandom = "0.4"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
