@@ -1,4 +1,8 @@
-# Download provider contract
+# Download Manager
+
+Trace the affected task through its provider, queue and API response. Reproduce failures with a disposable queue and a simulated provider. Check both the resulting task state and any provider calls. Keep real cloud files and account sessions out of test fixtures. For [browser login](src/browser/README.md), distinguish a simulated response from a verified session.
+
+## Download provider contract
 
 The shared scheduler, task state, and provider traits are in `src/backend/src/worker.rs` and `src/backend/src/worker/queue.rs`. BaiduPCS-Go belongs in `src/backend/src/worker/baidu/`. Add a new provider in its own module under `worker/`. Register it in `src/backend/src/main.rs`.
 

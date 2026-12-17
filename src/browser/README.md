@@ -2,6 +2,10 @@
 
 此 crate 既可作为独立检查工具运行，也已嵌入 `download_manager`（`download_manager xunlei-web-login`）。在 macOS 或 Linux 上使用已安装的 Chrome 或 Chromium，并在 `~/.download-manager-xunlei`（权限 `0700`，排他锁）维护专用配置目录。
 
+## 验证范围
+
+排查登录问题时，区分浏览器登录成功、凭据写入和再次续期三个结果。记录失败阶段和错误类型，分享日志前移除 Cookie、令牌、验证码和个人账号信息。下列命令会访问实际账号和指定数据库。
+
 ## 通过 `download_manager` 完成网页登录并验证续期
 
 ```sh
